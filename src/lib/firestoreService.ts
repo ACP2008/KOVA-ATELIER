@@ -11,6 +11,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
+  auth,
   db,
   deleteStorageFileIfExists,
   extractStoragePathFromUrl,
@@ -40,6 +41,7 @@ import {
   SEED_PRODUCTS,
   SEED_PROMOTIONS,
 } from '../data/seedCatalog';
+import { formatINR, formatIndianMobile } from './indiaLocale';
 
 export const BOOTSTRAP_ADMIN_EMAILS = [
   'acp161008@gmail.com',
@@ -113,58 +115,76 @@ export async function verifyAdminBackendAccess(
 
 export async function seedInitialCatalogIfEmpty(): Promise<boolean> {
   const productsPath = 'products';
+  let didWrite = false;
   try {
     const existingSnap = await getDocs(collection(db, productsPath));
     const tshirtCatSet = new Set<string>(MENS_CATEGORIES);
     const existingIds = new Set(existingSnap.docs.map((d) => d.id));
 
-    const batch = writeBatch(db);
-    let hasWrites = false;
-
-    // 1. Handle existing documents safely:
-    // - Delete ancient legacy female placeholder products if any remain
-    // - Safely ARCHIVE (never delete!) old non-T-shirt men's products so past order history stays intact
-    // - Sanitize deleted non-T-shirt secondary images on surviving T-shirt docs
+    // 1. Migrate or archive existing product documents individually so one legacy doc never blocks the rest
     for (const d of existingSnap.docs) {
       const data = d.data();
       const cat = String(data.category || '');
       const status = String(data.status || 'active');
 
       if (LEGACY_FEMALE_PRODUCT_IDS.includes(d.id)) {
-        batch.delete(doc(db, 'products', d.id));
-        hasWrites = true;
+        try {
+          await deleteDoc(doc(db, 'products', d.id));
+          didWrite = true;
+        } catch (err) {
+          console.warn(`Could not remove legacy product ${d.id}:`, err);
+        }
         continue;
       }
 
       if (!tshirtCatSet.has(cat)) {
         if (status !== 'archived') {
-          batch.update(doc(db, 'products', d.id), {
-            status: 'archived',
-            updatedAt: serverTimestamp(),
-          });
-          hasWrites = true;
+          try {
+            await updateDoc(doc(db, 'products', d.id), {
+              status: 'archived',
+              updatedAt: serverTimestamp(),
+            });
+            didWrite = true;
+          } catch (err) {
+            console.warn(`Could not archive non-tshirt product ${d.id}:`, err);
+          }
         }
         continue;
       }
 
-      // Existing valid T-shirt product: strip any removed non-T-shirt image URLs if present
       const imgs = Array.isArray(data.images) ? (data.images as string[]) : [];
       const cleanedImgs = imgs.filter(
         (img) => !LEGACY_DELETED_IMAGE_FRAGMENTS.some((frag) => String(img).includes(frag))
       );
-      if (cleanedImgs.length !== imgs.length) {
-        batch.update(doc(db, 'products', d.id), {
-          images:
+      const seedMatch = SEED_PRODUCTS.find((sp) => sp.id === d.id);
+      const needsInrSeedMigration = Boolean(
+        seedMatch && Number(data.price || 0) > 0 && Number(data.price || 0) < 200
+      );
+
+      if (cleanedImgs.length !== imgs.length || needsInrSeedMigration) {
+        const updateFields: Record<string, unknown> = {
+          updatedAt: serverTimestamp(),
+        };
+        if (cleanedImgs.length !== imgs.length) {
+          updateFields.images =
             cleanedImgs.length > 0
               ? cleanedImgs
-              : ['/src/assets/images/mens_oversized_black_tee_1795777633835.jpg'],
-          updatedAt: serverTimestamp(),
-        });
-        hasWrites = true;
+              : ['/src/assets/images/mens_oversized_black_tee_1795777633835.jpg'];
+        }
+        if (needsInrSeedMigration && seedMatch) {
+          updateFields.price = Math.round(seedMatch.price);
+          updateFields.discountPrice = Math.round(seedMatch.discountPrice);
+        }
+        try {
+          await updateDoc(doc(db, 'products', d.id), updateFields);
+          didWrite = true;
+        } catch (err) {
+          console.warn(`Could not migrate product ${d.id}:`, err);
+        }
       }
     }
 
-    // 2. Ensure all dedicated Men's T-Shirt flagship items exist (without overwriting customized existing T-shirts)
+    // 2. Ensure dedicated Men's T-Shirt flagship items exist
     const activeTShirtsCount = existingSnap.docs.filter((d) => {
       const data = d.data();
       return (
@@ -178,80 +198,156 @@ export async function seedInitialCatalogIfEmpty(): Promise<boolean> {
       for (const product of SEED_PRODUCTS) {
         if (!existingIds.has(product.id)) {
           const { id, ...rest } = product;
-          batch.set(doc(db, 'products', id), {
-            ...rest,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          hasWrites = true;
+          try {
+            await setDoc(doc(db, 'products', id), {
+              ...rest,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            didWrite = true;
+          } catch (err) {
+            console.warn(`Could not seed product ${id}:`, err);
+          }
         }
       }
     }
 
-    // 3. Ensure default promotions exist without overwriting existing ones
-    const promoSnap = await getDocs(collection(db, 'promotions'));
-    if (promoSnap.empty) {
-      for (const promo of SEED_PROMOTIONS) {
-        batch.set(doc(db, 'promotions', promo.code), {
-          ...promo,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        hasWrites = true;
+    // 3. Ensure default promotions exist and migrate legacy USD seed minimums to INR
+    try {
+      const promoSnap = await getDocs(collection(db, 'promotions'));
+      if (promoSnap.empty) {
+        for (const promo of SEED_PROMOTIONS) {
+          await setDoc(doc(db, 'promotions', promo.code), {
+            ...promo,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          didWrite = true;
+        }
+      } else {
+        for (const pd of promoSnap.docs) {
+          const pdata = pd.data();
+          if (pd.id === 'KOVA15' && Number(pdata.minOrderAmount || 0) === 100) {
+            await updateDoc(doc(db, 'promotions', pd.id), {
+              minOrderAmount: 1499,
+              updatedAt: serverTimestamp(),
+            });
+            didWrite = true;
+          } else if (pd.id === 'WELCOME10' && Number(pdata.minOrderAmount || 0) === 50) {
+            await updateDoc(doc(db, 'promotions', pd.id), {
+              minOrderAmount: 799,
+              updatedAt: serverTimestamp(),
+            });
+            didWrite = true;
+          }
+        }
       }
+    } catch (err) {
+      console.warn('Promotions migration skipped:', err);
     }
 
-    // 4. Ensure siteSettings/store exists and replaces any removed non-T-shirt banners or non-T-shirt copy
-    const settingsSnap = await getDoc(doc(db, 'siteSettings', 'store'));
-    if (!settingsSnap.exists()) {
-      batch.set(doc(db, 'siteSettings', 'store'), {
-        ...DEFAULT_SITE_SETTINGS,
-        updatedAt: serverTimestamp(),
-      });
-      hasWrites = true;
-    } else {
-      const sData = settingsSnap.data();
-      const heroImg = String(sData.heroImage || '');
-      const editImg = String(sData.editorialImage || '');
-      const heroBroken =
-        !heroImg || LEGACY_DELETED_IMAGE_FRAGMENTS.some((f) => heroImg.includes(f));
-      const editBroken =
-        !editImg || LEGACY_DELETED_IMAGE_FRAGMENTS.some((f) => editImg.includes(f));
-      const hasLegacyCopy =
-        String(sData.heroTitle || '').includes('Pure Wool & Silk') ||
-        String(sData.editorialTitle || '').toUpperCase().includes('FORMAL COLLECTION') ||
-        String(sData.tagline || '').toLowerCase().includes('selvedge denim');
+    // 4. Ensure siteSettings/store exists with strictly whitelisted Indian fields
+    try {
+      const settingsSnap = await getDoc(doc(db, 'siteSettings', 'store'));
+      if (!settingsSnap.exists()) {
+        await saveSiteSettingsToFirestore(DEFAULT_SITE_SETTINGS);
+        didWrite = true;
+      } else {
+        const sData = settingsSnap.data();
+        const heroImg = String(sData.heroImage || '');
+        const editImg = String(sData.editorialImage || '');
+        const heroBroken =
+          !heroImg || LEGACY_DELETED_IMAGE_FRAGMENTS.some((f) => heroImg.includes(f));
+        const editBroken =
+          !editImg || LEGACY_DELETED_IMAGE_FRAGMENTS.some((f) => editImg.includes(f));
+        const hasLegacyCopy =
+          String(sData.heroTitle || '').includes('Pure Wool & Silk') ||
+          String(sData.editorialTitle || '').toUpperCase().includes('FORMAL COLLECTION') ||
+          String(sData.tagline || '').toLowerCase().includes('selvedge denim');
+        const hasLegacyUsDefaults =
+          String(sData.contactPhone || '') === '+1 (212) 555-0194' ||
+          String(sData.whatsappNumber || '') === '12125550194' ||
+          String(sData.promoBannerText || '').includes('$') ||
+          (Number(sData.freeShippingThreshold) === 200 && Number(sData.standardShippingCost) === 15) ||
+          !sData.currency;
 
-      if (heroBroken || editBroken || hasLegacyCopy) {
-        batch.set(doc(db, 'siteSettings', 'store'), {
-          ...DEFAULT_SITE_SETTINGS,
-          ...sData,
-          tagline: hasLegacyCopy ? DEFAULT_SITE_SETTINGS.tagline : sData.tagline || DEFAULT_SITE_SETTINGS.tagline,
-          heroSubtitle: hasLegacyCopy
-            ? DEFAULT_SITE_SETTINGS.heroSubtitle
-            : sData.heroSubtitle || DEFAULT_SITE_SETTINGS.heroSubtitle,
-          heroCtaText: hasLegacyCopy
-            ? DEFAULT_SITE_SETTINGS.heroCtaText
-            : sData.heroCtaText || DEFAULT_SITE_SETTINGS.heroCtaText,
-          heroImage: heroBroken ? DEFAULT_SITE_SETTINGS.heroImage : heroImg,
-          editorialTitle: hasLegacyCopy
-            ? DEFAULT_SITE_SETTINGS.editorialTitle
-            : sData.editorialTitle || DEFAULT_SITE_SETTINGS.editorialTitle,
-          editorialSubtitle: hasLegacyCopy
-            ? DEFAULT_SITE_SETTINGS.editorialSubtitle
-            : sData.editorialSubtitle || DEFAULT_SITE_SETTINGS.editorialSubtitle,
-          editorialImage: editBroken ? DEFAULT_SITE_SETTINGS.editorialImage : editImg,
-          updatedAt: serverTimestamp(),
-        });
-        hasWrites = true;
+        if (heroBroken || editBroken || hasLegacyCopy || hasLegacyUsDefaults) {
+          const isLegacyShip =
+            Number(sData.freeShippingThreshold) === 200 && Number(sData.standardShippingCost) === 15;
+          await saveSiteSettingsToFirestore({
+            storeName: String(sData.storeName || DEFAULT_SITE_SETTINGS.storeName),
+            tagline: hasLegacyCopy
+              ? DEFAULT_SITE_SETTINGS.tagline
+              : String(sData.tagline || DEFAULT_SITE_SETTINGS.tagline),
+            logoText: String(sData.logoText || DEFAULT_SITE_SETTINGS.logoText),
+            heroTitle: hasLegacyCopy
+              ? DEFAULT_SITE_SETTINGS.heroTitle
+              : String(sData.heroTitle || DEFAULT_SITE_SETTINGS.heroTitle),
+            heroSubtitle: hasLegacyCopy
+              ? DEFAULT_SITE_SETTINGS.heroSubtitle
+              : String(sData.heroSubtitle || DEFAULT_SITE_SETTINGS.heroSubtitle),
+            heroCtaText: hasLegacyCopy
+              ? DEFAULT_SITE_SETTINGS.heroCtaText
+              : String(sData.heroCtaText || DEFAULT_SITE_SETTINGS.heroCtaText),
+            heroImage: heroBroken ? DEFAULT_SITE_SETTINGS.heroImage : heroImg,
+            promoBannerText: String(sData.promoBannerText || '').includes('$')
+              ? DEFAULT_SITE_SETTINGS.promoBannerText
+              : String(sData.promoBannerText || DEFAULT_SITE_SETTINGS.promoBannerText),
+            promoBannerActive:
+              typeof sData.promoBannerActive === 'boolean'
+                ? sData.promoBannerActive
+                : DEFAULT_SITE_SETTINGS.promoBannerActive,
+            editorialTitle: hasLegacyCopy
+              ? DEFAULT_SITE_SETTINGS.editorialTitle
+              : String(sData.editorialTitle || DEFAULT_SITE_SETTINGS.editorialTitle),
+            editorialSubtitle: hasLegacyCopy
+              ? DEFAULT_SITE_SETTINGS.editorialSubtitle
+              : String(sData.editorialSubtitle || DEFAULT_SITE_SETTINGS.editorialSubtitle),
+            editorialImage: editBroken ? DEFAULT_SITE_SETTINGS.editorialImage : editImg,
+            contactEmail: String(sData.contactEmail || DEFAULT_SITE_SETTINGS.contactEmail),
+            contactPhone:
+              String(sData.contactPhone || '') === '+1 (212) 555-0194'
+                ? ''
+                : String(sData.contactPhone || ''),
+            whatsappNumber:
+              String(sData.whatsappNumber || '') === '12125550194'
+                ? ''
+                : String(sData.whatsappNumber || ''),
+            businessAddress: String(sData.businessAddress || ''),
+            instagramUrl: String(sData.instagramUrl || DEFAULT_SITE_SETTINGS.instagramUrl),
+            pinterestUrl: String(sData.pinterestUrl || DEFAULT_SITE_SETTINGS.pinterestUrl),
+            twitterUrl: String(sData.twitterUrl || DEFAULT_SITE_SETTINGS.twitterUrl),
+            freeShippingThreshold: isLegacyShip
+              ? DEFAULT_SITE_SETTINGS.freeShippingThreshold
+              : Number(sData.freeShippingThreshold ?? DEFAULT_SITE_SETTINGS.freeShippingThreshold),
+            standardShippingCost: isLegacyShip
+              ? DEFAULT_SITE_SETTINGS.standardShippingCost
+              : Number(sData.standardShippingCost ?? DEFAULT_SITE_SETTINGS.standardShippingCost),
+            shippingProvider: String(sData.shippingProvider || DEFAULT_SITE_SETTINGS.shippingProvider),
+            estimatedDeliveryDays: String(
+              sData.estimatedDeliveryDays || DEFAULT_SITE_SETTINGS.estimatedDeliveryDays
+            ),
+            deliveryAvailable: sData.deliveryAvailable !== false,
+            serviceabilityMode:
+              sData.serviceabilityMode === 'pin_list' || sData.serviceabilityMode === 'provider_api'
+                ? sData.serviceabilityMode
+                : 'all_india',
+            serviceablePinCodes: String(sData.serviceablePinCodes || ''),
+            pickupPinCode: String(sData.pickupPinCode || ''),
+            country: 'India',
+            currency: 'INR',
+            lowStockThreshold: Number(
+              sData.lowStockThreshold ?? DEFAULT_SITE_SETTINGS.lowStockThreshold ?? 5
+            ),
+          });
+          didWrite = true;
+        }
       }
+    } catch (err) {
+      console.warn('SiteSettings migration skipped:', err);
     }
 
-    if (hasWrites) {
-      await batch.commit();
-      return true;
-    }
-    return false;
+    return didWrite;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, productsPath);
   }
@@ -526,7 +622,7 @@ export async function validatePromoCode(
       return {
         valid: false,
         discountAmount: 0,
-        error: `Minimum order of $${data.minOrderAmount} required for ${code}.`,
+        error: `Minimum order of ${formatINR(data.minOrderAmount)} required for ${code}.`,
       };
     }
 
@@ -542,6 +638,7 @@ export async function validatePromoCode(
 }
 
 export async function placeCustomerOrder(params: {
+  orderId?: string;
   userId: string;
   customerName: string;
   customerEmail: string;
@@ -551,65 +648,193 @@ export async function placeCustomerOrder(params: {
   promoCode: string;
   discountAmount: number;
   shippingCost: number;
-  paymentMethod: PaymentMethod;
   notes: string;
-}): Promise<{ orderId: string; orderNumber: string }> {
-  const orderId = `ord-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+  shippingProvider?: string;
+  estimatedDelivery?: string;
+}): Promise<{ orderId: string; orderNumber: string; total: number }> {
+  const activeAuthUid = auth.currentUser?.uid;
+  if (!activeAuthUid) {
+    throw new Error('Your sign-in session expired. Please sign in again to place your order.');
+  }
+  const verifiedUserId = activeAuthUid;
+
+  const orderId = params.orderId
+    ? sanitizeId(params.orderId)
+    : `ord-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
   const orderNumber = `KV-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
-  const subtotal = params.items.reduce((sum, item) => sum + item.price * item.quantity, 0);
-  const total = subtotal - params.discountAmount + params.shippingCost;
+
+  // 1. Authoritatively reconcile item prices against live Firestore product documents
+  //    so stale localStorage cart prices never trigger server-side pricing rule rejections.
+  const slicedItems = params.items.slice(0, 7);
+  const verifiedItems: OrderItem[] = [];
+  for (const item of slicedItems) {
+    let prodSnap;
+    try {
+      prodSnap = await getDoc(doc(db, 'products', item.productId));
+    } catch {
+      throw new Error(
+        `"${item.name}" is currently unavailable in the live catalog. Please remove it from your bag and try again.`
+      );
+    }
+    if (!prodSnap.exists()) {
+      throw new Error(
+        `"${item.name}" is no longer available in the live catalog. Please remove it from your bag and try again.`
+      );
+    }
+    const pdata = prodSnap.data();
+    const rawPrice = Math.round(Number(pdata.price || 0));
+    const rawDiscount = Math.round(Number(pdata.discountPrice || 0));
+    const liveEffectivePrice = rawDiscount > 0 && rawDiscount < rawPrice ? rawDiscount : rawPrice;
+    if (!Number.isFinite(liveEffectivePrice) || liveEffectivePrice < 1) {
+      throw new Error(`Invalid catalog pricing for "${item.name}".`);
+    }
+
+    const rawImgs = Array.isArray(pdata.images) ? (pdata.images as string[]) : [];
+    const candidateImg = (item.image || rawImgs[0] || '').trim();
+    const safeImg =
+      candidateImg &&
+      !candidateImg.startsWith('data:') &&
+      !candidateImg.startsWith('blob:') &&
+      !candidateImg.startsWith('file:')
+        ? candidateImg
+        : rawImgs[0] || '/src/assets/images/mens_oversized_black_tee_1795777633835.jpg';
+
+    verifiedItems.push({
+      productId: item.productId,
+      name: String(pdata.name || item.name || 'T-Shirt').trim().slice(0, 120) || 'T-Shirt',
+      sku: String(pdata.sku || item.sku || 'KOVA-TEE').trim().slice(0, 40) || 'KOVA-TEE',
+      price: liveEffectivePrice,
+      quantity: Math.max(1, Math.min(20, Math.round(item.quantity))),
+      size: (item.size || 'M').trim().slice(0, 20) || 'M',
+      color: (item.color || 'Black').trim().slice(0, 40) || 'Black',
+      image: safeImg.slice(0, 1500),
+    });
+  }
+
+  const subtotal = verifiedItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
+
+  // 2. Authoritatively reconcile promo code discount against live Firestore promotion doc
+  let verifiedPromoCode = params.promoCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
+  let verifiedDiscount = 0;
+  if (verifiedPromoCode) {
+    try {
+      const promoSnap = await getDoc(doc(db, 'promotions', verifiedPromoCode));
+      if (promoSnap.exists()) {
+        const promo = promoSnap.data();
+        if (promo.active === true && subtotal >= Number(promo.minOrderAmount || 0)) {
+          verifiedDiscount =
+            promo.type === 'percentage'
+              ? Math.round((subtotal * Number(promo.value || 0)) / 100)
+              : Math.min(subtotal, Math.round(Number(promo.value || 0)));
+        } else {
+          verifiedPromoCode = '';
+          verifiedDiscount = 0;
+        }
+      } else {
+        verifiedPromoCode = '';
+        verifiedDiscount = 0;
+      }
+    } catch {
+      verifiedPromoCode = '';
+      verifiedDiscount = 0;
+    }
+  }
+
+  // 3. Authoritatively reconcile shipping cost against live Firestore siteSettings/store
+  let liveFreeThreshold = 999;
+  let liveStdShipping = 79;
+  try {
+    const settingsSnap = await getDoc(doc(db, 'siteSettings', 'store'));
+    if (settingsSnap.exists()) {
+      const sdata = settingsSnap.data();
+      if (typeof sdata.freeShippingThreshold === 'number' && Number.isFinite(sdata.freeShippingThreshold)) {
+        liveFreeThreshold = Math.round(sdata.freeShippingThreshold);
+      }
+      if (typeof sdata.standardShippingCost === 'number' && Number.isFinite(sdata.standardShippingCost)) {
+        liveStdShipping = Math.round(sdata.standardShippingCost);
+      }
+    }
+  } catch {
+    // Fallback to default threshold/cost if settings doc is absent
+  }
+
+  const netAfterDiscount = Math.max(0, subtotal - verifiedDiscount);
+  const verifiedShippingCost = netAfterDiscount >= liveFreeThreshold ? 0 : liveStdShipping;
+  const total = subtotal - verifiedDiscount + verifiedShippingCost;
+
+  const pinCodeClean = (params.shippingAddress.pinCode || params.shippingAddress.postalCode || '')
+    .replace(/\D/g, '')
+    .slice(0, 6);
+  const houseClean = (params.shippingAddress.houseNumber || '').trim().slice(0, 100);
+  const streetClean = (params.shippingAddress.streetArea || '').trim().slice(0, 160);
+  const landmarkClean = (params.shippingAddress.landmark || '').trim().slice(0, 120);
+  const rawCombined =
+    params.shippingAddress.address.trim() ||
+    [houseClean, streetClean, landmarkClean ? `Near ${landmarkClean}` : '']
+      .filter(Boolean)
+      .join(', ');
+  const combinedAddress =
+    rawCombined.length >= 4
+      ? rawCombined
+      : `${rawCombined}, ${params.shippingAddress.city.trim()}`.slice(0, 250);
+  const normalizedPhone = formatIndianMobile(params.customerPhone);
 
   const orderPath = `orders/${orderId}`;
   try {
     const batch = writeBatch(db);
-    batch.set(doc(db, 'orders', orderId), {
+    const orderDoc: Record<string, unknown> = {
       orderNumber,
-      userId: params.userId,
+      userId: verifiedUserId,
       customerName: params.customerName.trim().slice(0, 100),
       customerEmail: params.customerEmail.trim().slice(0, 120),
-      customerPhone: params.customerPhone.trim().slice(0, 30),
+      customerPhone: normalizedPhone.slice(0, 30),
       shippingAddress: {
-        address: params.shippingAddress.address.trim().slice(0, 200),
+        address: combinedAddress.slice(0, 250),
+        houseNumber: houseClean,
+        streetArea: streetClean,
+        landmark: landmarkClean,
         city: params.shippingAddress.city.trim().slice(0, 80),
         state: params.shippingAddress.state.trim().slice(0, 80),
-        postalCode: params.shippingAddress.postalCode.trim().slice(0, 20),
+        postalCode: pinCodeClean,
+        pinCode: pinCodeClean,
       },
-      items: params.items.slice(0, 7).map((item) => ({
-        productId: item.productId,
-        name: item.name.slice(0, 120),
-        sku: item.sku.slice(0, 40),
-        price: Math.round(item.price),
-        quantity: Math.max(1, Math.min(20, Math.round(item.quantity))),
-        size: item.size.slice(0, 20),
-        color: item.color.slice(0, 40),
-        image: item.image.slice(0, 1500),
-      })),
+      items: verifiedItems,
       subtotal: Math.round(subtotal),
-      promoCode: params.promoCode.trim().toUpperCase().slice(0, 32),
-      discountAmount: Math.round(params.discountAmount),
-      shippingCost: Math.round(params.shippingCost),
+      promoCode: verifiedPromoCode,
+      discountAmount: Math.round(verifiedDiscount),
+      shippingCost: Math.round(verifiedShippingCost),
       total: Math.round(total),
-      paymentMethod: params.paymentMethod,
-      paymentStatus: 'pending',
-      status: 'Pending',
+      paymentMethod: 'COD',
+      paymentStatus: 'Pending',
+      status: 'Placed',
       notes: (params.notes || '').trim().slice(0, 500),
+      currency: 'INR',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    };
+
+    if (params.shippingProvider) {
+      orderDoc.shippingProvider = params.shippingProvider.trim().slice(0, 80);
+    }
+    if (params.estimatedDelivery) {
+      orderDoc.estimatedDelivery = params.estimatedDelivery.trim().slice(0, 80);
+    }
+
+    batch.set(doc(db, 'orders', orderId), orderDoc);
 
     // Atomic notification matching Pillar 7 Atomicity Guarantee
     const notifId = `notif-ord-${Date.now()}`;
     batch.set(doc(db, 'notifications', notifId), {
       type: 'new_order',
-      title: `New Order ${orderNumber}`,
-      message: `${params.customerName.trim().slice(0, 60)} placed an order totaling $${Math.round(total)}.`,
+      title: `New COD Order ${orderNumber}`,
+      message: `${params.customerName.trim().slice(0, 60)} placed a COD order totaling ${formatINR(Math.round(total))}.`,
       relatedId: orderId,
       read: false,
       createdAt: serverTimestamp(),
     });
 
     await batch.commit();
-    return { orderId, orderNumber };
+    return { orderId, orderNumber, total: Math.round(total) };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, orderPath);
   }
@@ -617,7 +842,14 @@ export async function placeCustomerOrder(params: {
 
 export async function updateOrderByAdmin(
   order: Order,
-  updates: { status?: OrderStatus; paymentStatus?: PaymentStatus; notes?: string }
+  updates: {
+    status?: OrderStatus;
+    paymentStatus?: PaymentStatus;
+    notes?: string;
+    shippingProvider?: string;
+    trackingNumber?: string;
+    estimatedDelivery?: string;
+  }
 ): Promise<void> {
   const path = `orders/${order.id}`;
   try {
@@ -628,6 +860,15 @@ export async function updateOrderByAdmin(
     if (updates.status !== undefined) updatePayload.status = updates.status;
     if (updates.paymentStatus !== undefined) updatePayload.paymentStatus = updates.paymentStatus;
     if (updates.notes !== undefined) updatePayload.notes = updates.notes.slice(0, 500);
+    if (updates.shippingProvider !== undefined) {
+      updatePayload.shippingProvider = updates.shippingProvider.trim().slice(0, 80);
+    }
+    if (updates.trackingNumber !== undefined) {
+      updatePayload.trackingNumber = updates.trackingNumber.trim().slice(0, 80);
+    }
+    if (updates.estimatedDelivery !== undefined) {
+      updatePayload.estimatedDelivery = updates.estimatedDelivery.trim().slice(0, 80);
+    }
 
     batch.update(doc(db, 'orders', order.id), updatePayload);
 
@@ -679,9 +920,13 @@ export async function ensureUserProfileInFirestore(params: {
         email: d.email || params.email,
         phone: d.phone || '',
         address: d.address || '',
+        houseNumber: d.houseNumber || '',
+        streetArea: d.streetArea || '',
+        landmark: d.landmark || '',
         city: d.city || '',
         state: d.state || '',
         postalCode: d.postalCode || '',
+        pinCode: d.pinCode || d.postalCode || '',
         wishlist: Array.isArray(d.wishlist) ? d.wishlist : [],
         createdAt: timestampToIso(d.createdAt),
         updatedAt: timestampToIso(d.updatedAt),
@@ -694,9 +939,13 @@ export async function ensureUserProfileInFirestore(params: {
       email: params.email.slice(0, 120),
       phone: '',
       address: '',
+      houseNumber: '',
+      streetArea: '',
+      landmark: '',
       city: '',
       state: '',
       postalCode: '',
+      pinCode: '',
       wishlist: (params.initialWishlist || []).slice(0, 50),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -714,16 +963,35 @@ export async function ensureUserProfileInFirestore(params: {
 
 export async function updateUserProfileFields(
   uid: string,
-  fields: Partial<Pick<UserProfile, 'displayName' | 'phone' | 'address' | 'city' | 'state' | 'postalCode' | 'wishlist'>>
+  fields: Partial<
+    Pick<
+      UserProfile,
+      | 'displayName'
+      | 'phone'
+      | 'address'
+      | 'houseNumber'
+      | 'streetArea'
+      | 'landmark'
+      | 'city'
+      | 'state'
+      | 'postalCode'
+      | 'pinCode'
+      | 'wishlist'
+    >
+  >
 ): Promise<void> {
   const path = `users/${uid}`;
   const payload: Record<string, unknown> = { updatedAt: serverTimestamp() };
   if (fields.displayName !== undefined) payload.displayName = fields.displayName.slice(0, 100);
   if (fields.phone !== undefined) payload.phone = fields.phone.slice(0, 30);
-  if (fields.address !== undefined) payload.address = fields.address.slice(0, 200);
+  if (fields.address !== undefined) payload.address = fields.address.slice(0, 250);
+  if (fields.houseNumber !== undefined) payload.houseNumber = fields.houseNumber.slice(0, 100);
+  if (fields.streetArea !== undefined) payload.streetArea = fields.streetArea.slice(0, 160);
+  if (fields.landmark !== undefined) payload.landmark = fields.landmark.slice(0, 120);
   if (fields.city !== undefined) payload.city = fields.city.slice(0, 80);
   if (fields.state !== undefined) payload.state = fields.state.slice(0, 80);
   if (fields.postalCode !== undefined) payload.postalCode = fields.postalCode.slice(0, 20);
+  if (fields.pinCode !== undefined) payload.pinCode = fields.pinCode.slice(0, 10);
   if (fields.wishlist !== undefined) payload.wishlist = fields.wishlist.slice(0, 50);
 
   try {
@@ -739,7 +1007,7 @@ export async function savePromotionToFirestore(promo: Promotion, isEdit: boolean
   const valueInt =
     promo.type === 'percentage'
       ? Math.max(1, Math.min(90, Math.round(promo.value)))
-      : Math.max(1, Math.min(10000, Math.round(promo.value)));
+      : Math.max(1, Math.min(100000, Math.round(promo.value)));
 
   try {
     const refDoc = doc(db, 'promotions', code);
@@ -748,7 +1016,7 @@ export async function savePromotionToFirestore(promo: Promotion, isEdit: boolean
       code,
       type: promo.type,
       value: valueInt,
-      minOrderAmount: Math.max(0, Math.round(promo.minOrderAmount || 0)),
+      minOrderAmount: Math.max(0, Math.min(500000, Math.round(promo.minOrderAmount || 0))),
       expiresAt: promo.expiresAt.slice(0, 40),
       active: Boolean(promo.active),
       usageCount: Math.max(0, Math.round(promo.usageCount || 0)),
@@ -788,11 +1056,20 @@ export async function saveSiteSettingsToFirestore(settings: SiteSettings): Promi
       contactEmail: settings.contactEmail.trim().slice(0, 120),
       contactPhone: settings.contactPhone.trim().slice(0, 30),
       whatsappNumber: settings.whatsappNumber.trim().slice(0, 30),
+      businessAddress: (settings.businessAddress || '').trim().slice(0, 300),
       instagramUrl: settings.instagramUrl.trim().slice(0, 200),
       pinterestUrl: settings.pinterestUrl.trim().slice(0, 200),
       twitterUrl: settings.twitterUrl.trim().slice(0, 200),
-      freeShippingThreshold: Math.max(0, Math.round(Number(settings.freeShippingThreshold) || 0)),
-      standardShippingCost: Math.max(0, Math.round(Number(settings.standardShippingCost) || 0)),
+      freeShippingThreshold: Math.max(0, Math.min(100000, Math.round(Number(settings.freeShippingThreshold) || 0))),
+      standardShippingCost: Math.max(0, Math.min(10000, Math.round(Number(settings.standardShippingCost) || 0))),
+      shippingProvider: (settings.shippingProvider || 'Shiprocket').trim().slice(0, 80),
+      estimatedDeliveryDays: (settings.estimatedDeliveryDays || '3–5 business days').trim().slice(0, 60),
+      deliveryAvailable: settings.deliveryAvailable !== false,
+      serviceabilityMode: settings.serviceabilityMode || 'all_india',
+      serviceablePinCodes: (settings.serviceablePinCodes || '').trim().slice(0, 2000),
+      pickupPinCode: (settings.pickupPinCode || '').replace(/\D/g, '').slice(0, 6),
+      country: 'India',
+      currency: 'INR',
       lowStockThreshold: Math.max(
         1,
         Math.min(100, Math.round(Number(settings.lowStockThreshold ?? 5) || 5))
@@ -842,6 +1119,12 @@ export async function subscribeToNewsletter(email: string): Promise<void> {
 }
 
 export function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
+  const rawAddr = (data.shippingAddress as ShippingAddress) || {
+    address: '',
+    city: '',
+    state: '',
+    postalCode: '',
+  };
   return {
     id,
     orderNumber: String(data.orderNumber || ''),
@@ -849,11 +1132,15 @@ export function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
     customerName: String(data.customerName || ''),
     customerEmail: String(data.customerEmail || ''),
     customerPhone: String(data.customerPhone || ''),
-    shippingAddress: (data.shippingAddress as ShippingAddress) || {
-      address: '',
-      city: '',
-      state: '',
-      postalCode: '',
+    shippingAddress: {
+      address: String(rawAddr.address || ''),
+      houseNumber: rawAddr.houseNumber ? String(rawAddr.houseNumber) : '',
+      streetArea: rawAddr.streetArea ? String(rawAddr.streetArea) : '',
+      landmark: rawAddr.landmark ? String(rawAddr.landmark) : '',
+      city: String(rawAddr.city || ''),
+      state: String(rawAddr.state || ''),
+      postalCode: String(rawAddr.postalCode || rawAddr.pinCode || ''),
+      pinCode: String(rawAddr.pinCode || rawAddr.postalCode || ''),
     },
     items: (data.items as OrderItem[]) || [],
     subtotal: Number(data.subtotal || 0),
@@ -861,10 +1148,14 @@ export function mapOrderDoc(id: string, data: Record<string, unknown>): Order {
     discountAmount: Number(data.discountAmount || 0),
     shippingCost: Number(data.shippingCost || 0),
     total: Number(data.total || 0),
-    paymentMethod: (data.paymentMethod as PaymentMethod) || 'cod',
-    paymentStatus: (data.paymentStatus as PaymentStatus) || 'pending',
-    status: (data.status as OrderStatus) || 'Pending',
+    paymentMethod: (data.paymentMethod as PaymentMethod) || 'COD',
+    paymentStatus: (data.paymentStatus as PaymentStatus) || 'Pending',
+    status: (data.status as OrderStatus) || 'Placed',
     notes: String(data.notes || ''),
+    shippingProvider: data.shippingProvider ? String(data.shippingProvider) : undefined,
+    trackingNumber: data.trackingNumber ? String(data.trackingNumber) : undefined,
+    estimatedDelivery: data.estimatedDelivery ? String(data.estimatedDelivery) : undefined,
+    currency: 'INR',
     createdAt: timestampToIso(data.createdAt),
     updatedAt: timestampToIso(data.updatedAt),
   };

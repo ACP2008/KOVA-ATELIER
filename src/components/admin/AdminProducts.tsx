@@ -39,6 +39,7 @@ import {
   resolveProductBadges,
 } from '../../lib/productBadges';
 import { MENS_CATEGORIES, MENS_SIZES, STUDIO_MEDIA_LIBRARY } from '../../data/seedCatalog';
+import { formatINR } from '../../lib/indiaLocale';
 import { Product, ProductBadge, ProductCategory, ProductColor, ProductStatus } from '../../types';
 import { ResilientImage } from '../ui/ResilientImage';
 
@@ -72,7 +73,7 @@ const EMPTY_FORM: Omit<Product, 'createdAt' | 'updatedAt'> = {
   category: 'Oversized T-Shirts',
   description: '',
   fabricInfo: '100% Organic Combed Cotton (280 GSM). Machine wash cold.',
-  price: 78,
+  price: 1299,
   discountPrice: 0,
   sku: '',
   sizes: ['S', 'M', 'L', 'XL', 'XXL'],
@@ -826,10 +827,12 @@ export function AdminProducts({ globalSearch }: AdminProductsProps) {
                   </td>
                   <td className="py-3.5 px-3 text-right font-mono tabular-nums">
                     <span className="font-semibold text-zinc-950 dark:text-white">
-                      ${p.discountPrice > 0 ? p.discountPrice : p.price}
+                      {formatINR(p.discountPrice > 0 ? p.discountPrice : p.price)}
                     </span>
                     {p.discountPrice > 0 && (
-                      <span className="block text-[10px] text-zinc-400 line-through">${p.price}</span>
+                      <span className="block text-[10px] text-zinc-400 line-through">
+                        {formatINR(p.price)}
+                      </span>
                     )}
                   </td>
                   <td className="py-3.5 px-3 text-right font-mono tabular-nums">
@@ -960,13 +963,13 @@ export function AdminProducts({ globalSearch }: AdminProductsProps) {
 
                 <div>
                   <label className="block font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
-                    Price (USD, whole integer) *
+                    Price (INR ₹, whole integer) *
                   </label>
                   <input
                     type="number"
                     required
                     min={1}
-                    max={100000}
+                    max={500000}
                     value={form.price}
                     onChange={(e) => setForm({ ...form, price: Math.max(1, Number(e.target.value)) })}
                     className="w-full px-3.5 py-2.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-transparent font-mono text-sm"
@@ -975,7 +978,7 @@ export function AdminProducts({ globalSearch }: AdminProductsProps) {
 
                 <div>
                   <label className="block font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
-                    Discount Price (0 = no sale)
+                    Discount Price (INR ₹, 0 = no sale)
                   </label>
                   <input
                     type="number"

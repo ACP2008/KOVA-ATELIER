@@ -3,6 +3,7 @@ import { Heart, Plus } from 'lucide-react';
 import { Product } from '../../types';
 import { useStore } from '../../context/StoreContext';
 import { getBadgeStyleClasses, resolveProductBadges } from '../../lib/productBadges';
+import { formatINR } from '../../lib/indiaLocale';
 import { ResilientImage } from '../ui/ResilientImage';
 
 interface ProductCardProps {
@@ -131,9 +132,9 @@ export function ProductCard({ product }: ProductCardProps) {
 
         <div className="flex items-center justify-between gap-2 pt-0.5 mt-auto">
           <div className="flex items-baseline gap-1.5 sm:gap-2 font-mono text-xs sm:text-sm tabular-nums shrink-0">
-            <span className="font-medium text-zinc-950">${effectivePrice}</span>
+            <span className="font-medium text-zinc-950">{formatINR(effectivePrice)}</span>
             {product.discountPrice > 0 && (
-              <span className="text-[11px] sm:text-xs text-zinc-400 line-through">${product.price}</span>
+              <span className="text-[11px] sm:text-xs text-zinc-400 line-through">{formatINR(product.price)}</span>
             )}
           </div>
           <div className="flex items-center gap-1 sm:gap-1.5 shrink-0" aria-label="Available colors">

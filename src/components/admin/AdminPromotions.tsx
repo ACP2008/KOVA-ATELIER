@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Plus, Trash2, X } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
 import { deletePromotionFromFirestore, savePromotionToFirestore } from '../../lib/firestoreService';
+import { formatINR, formatIndiaDate } from '../../lib/indiaLocale';
 import { Promotion, PromotionType } from '../../types';
 
 export function AdminPromotions() {
@@ -14,7 +15,7 @@ export function AdminPromotions() {
     code: '',
     type: 'percentage',
     value: 15,
-    minOrderAmount: 200,
+    minOrderAmount: 999,
     expiresAt: '2027-06-30',
     active: true,
     usageCount: 0,
@@ -26,7 +27,7 @@ export function AdminPromotions() {
       code: '',
       type: 'percentage',
       value: 15,
-      minOrderAmount: 200,
+      minOrderAmount: 999,
       expiresAt: '2027-06-30',
       active: true,
       usageCount: 0,
@@ -66,7 +67,7 @@ export function AdminPromotions() {
       addToast('success', isEditing ? 'Promotion Updated' : 'Promotion Created', `Code ${cleanCode} saved.`);
       setModalOpen(false);
     } catch {
-      addToast('error', 'Save Failed', 'Verify discount values (percentage 1–90%, fixed $1–$10,000).');
+      addToast('error', 'Save Failed', 'Verify discount values (percentage 1–90%, fixed ₹1–₹1,00,000).');
     } finally {
       setSaving(false);
     }
@@ -129,12 +130,14 @@ export function AdminPromotions() {
                     {promo.code}
                   </td>
                   <td className="py-3.5 px-3 font-mono tabular-nums">
-                    {promo.type === 'percentage' ? `${promo.value}% off` : `$${promo.value} off`}
+                    {promo.type === 'percentage' ? `${promo.value}% off` : `${formatINR(promo.value)} off`}
                   </td>
                   <td className="py-3.5 px-3 text-right font-mono tabular-nums text-zinc-600 dark:text-zinc-400">
-                    ${promo.minOrderAmount}
+                    {formatINR(promo.minOrderAmount)}
                   </td>
-                  <td className="py-3.5 px-3 font-mono text-zinc-500">{promo.expiresAt}</td>
+                  <td className="py-3.5 px-3 font-mono text-zinc-500">
+                    {formatIndiaDate(promo.expiresAt)}
+                  </td>
                   <td className="py-3.5 px-3">
                     <button
                       onClick={() => handleToggleActive(promo)}
@@ -221,18 +224,18 @@ export function AdminPromotions() {
                   className="w-full px-3 py-2.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900"
                 >
                   <option value="percentage">Percentage (%)</option>
-                  <option value="fixed">Fixed Amount ($)</option>
+                  <option value="fixed">Fixed Amount (₹)</option>
                 </select>
               </div>
               <div>
                 <label className="block font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
-                  Value ({form.type === 'percentage' ? '1–90%' : 'USD'})
+                  Value ({form.type === 'percentage' ? '1–90%' : 'INR ₹'})
                 </label>
                 <input
                   type="number"
                   required
                   min={1}
-                  max={form.type === 'percentage' ? 90 : 10000}
+                  max={form.type === 'percentage' ? 90 : 100000}
                   value={form.value}
                   onChange={(e) => setForm({ ...form, value: Number(e.target.value) })}
                   className="w-full px-3.5 py-2.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-transparent font-mono text-sm"
@@ -243,12 +246,12 @@ export function AdminPromotions() {
             <div className="grid grid-cols-1 min-[376px]:grid-cols-2 gap-3">
               <div>
                 <label className="block font-medium text-zinc-700 dark:text-zinc-300 mb-1.5">
-                  Min Order Amount ($)
+                  Min Order Amount (INR ₹)
                 </label>
                 <input
                   type="number"
                   min={0}
-                  max={50000}
+                  max={500000}
                   value={form.minOrderAmount}
                   onChange={(e) => setForm({ ...form, minOrderAmount: Number(e.target.value) })}
                   className="w-full px-3.5 py-2.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-transparent font-mono text-sm"

@@ -145,7 +145,7 @@ export function NewsletterPopup() {
                   You&apos;re on the List
                 </h2>
                 <p className="text-sm text-zinc-600 leading-relaxed">
-                  Enjoy 15% off your first order over $100 with your private welcome code below.
+                  Enjoy 15% off your first order over ₹1,499 with your private welcome code below.
                 </p>
               </div>
 

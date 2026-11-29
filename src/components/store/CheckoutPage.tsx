@@ -1,12 +1,33 @@
-import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Banknote, Building2, CheckCircle2, Lock, Tag } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  Banknote,
+  CheckCircle2,
+  Loader2,
+  Lock,
+  MapPin,
+  Tag,
+  Truck,
+} from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
 import {
   placeCustomerOrder,
   updateUserProfileFields,
   validatePromoCode,
 } from '../../lib/firestoreService';
-import { PaymentMethod, Promotion } from '../../types';
+import {
+  evaluateStorePinCodePolicy,
+  formatINR,
+  formatIndianMobile,
+  getEstimatedDeliveryRange,
+  INDIA_STATES_AND_UTS,
+  isValidIndianMobile,
+  isValidIndianPinCode,
+  normalizeIndianMobile,
+  PinCodeCheckResult,
+} from '../../lib/indiaLocale';
+import { Promotion } from '../../types';
 import { ResilientImage } from '../ui/ResilientImage';
 
 export function CheckoutPage() {
@@ -25,13 +46,19 @@ export function CheckoutPage() {
 
   const [customerName, setCustomerName] = useState('');
   const [customerEmail, setCustomerEmail] = useState('');
-  const [customerPhone, setCustomerPhone] = useState('');
-  const [address, setAddress] = useState('');
+  const [customerMobile, setCustomerMobile] = useState('');
+  const [houseNumber, setHouseNumber] = useState('');
+  const [streetArea, setStreetArea] = useState('');
+  const [landmark, setLandmark] = useState('');
   const [city, setCity] = useState('');
   const [stateRegion, setStateRegion] = useState('');
-  const [postalCode, setPostalCode] = useState('');
+  const [pinCode, setPinCode] = useState('');
   const [notes, setNotes] = useState('');
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cod');
+  const [codConfirmed, setCodConfirmed] = useState(false);
+
+  const [checkingPin, setCheckingPin] = useState(false);
+  const [pinResult, setPinResult] = useState<PinCodeCheckResult | null>(null);
+  const lastCheckedPinRef = useRef<string>('');
 
   const [promoInput, setPromoInput] = useState('');
   const [appliedPromo, setAppliedPromo] = useState<{ promo: Promotion; discount: number } | null>(
@@ -41,32 +68,123 @@ export function CheckoutPage() {
   const [promoChecking, setPromoChecking] = useState(false);
 
   const [placingOrder, setPlacingOrder] = useState(false);
+  const submittingRef = useRef(false);
+  const idempotentOrderRef = useRef<{ signature: string; orderId: string } | null>(null);
+
   const [placedReceipt, setPlacedReceipt] = useState<{
     orderNumber: string;
     total: number;
-    paymentMethod: PaymentMethod;
+    estimatedDelivery: string;
   } | null>(null);
+
+  const cartSignature = useMemo(() => {
+    const itemsSig = cart
+      .map((c) => `${c.productId}:${c.size}:${c.color}:${c.quantity}:${c.price}`)
+      .join('|');
+    return `${user?.uid || 'anon'}::${appliedPromo?.promo.code || ''}::${itemsSig}`;
+  }, [cart, user?.uid, appliedPromo?.promo.code]);
 
   useEffect(() => {
     if (userProfile) {
       setCustomerName((v) => v || userProfile.displayName || user?.displayName || '');
       setCustomerEmail((v) => v || userProfile.email || user?.email || '');
-      setCustomerPhone((v) => v || userProfile.phone || '');
-      setAddress((v) => v || userProfile.address || '');
+      setCustomerMobile((v) => v || normalizeIndianMobile(userProfile.phone || ''));
+      setHouseNumber((v) => v || userProfile.houseNumber || '');
+      setStreetArea((v) => v || userProfile.streetArea || userProfile.address || '');
+      setLandmark((v) => v || userProfile.landmark || '');
       setCity((v) => v || userProfile.city || '');
-      setStateRegion((v) => v || userProfile.state || '');
-      setPostalCode((v) => v || userProfile.postalCode || '');
+      setStateRegion((v) => {
+        if (v) return v;
+        if (userProfile.state && INDIA_STATES_AND_UTS.includes(userProfile.state)) {
+          return userProfile.state;
+        }
+        return '';
+      });
+      setPinCode(
+        (v) =>
+          v || (userProfile.pinCode || userProfile.postalCode || '').replace(/\D/g, '').slice(0, 6)
+      );
     } else if (user) {
       setCustomerName((v) => v || user.displayName || '');
       setCustomerEmail((v) => v || user.email || '');
     }
   }, [user, userProfile]);
 
+  const checkPinServiceability = useCallback(
+    async (rawPin: string): Promise<PinCodeCheckResult> => {
+      const cleaned = rawPin.replace(/\D/g, '').slice(0, 6);
+      if (!isValidIndianPinCode(cleaned)) {
+        const invalidRes: PinCodeCheckResult = {
+          checked: true,
+          serviceable: false,
+          pinCode: cleaned,
+          source: 'store_policy',
+          message: 'Enter a valid 6-digit Indian PIN code (starting with 1–9).',
+        };
+        setPinResult(invalidRes);
+        return invalidRes;
+      }
+
+      setCheckingPin(true);
+      lastCheckedPinRef.current = cleaned;
+      try {
+        const res = await fetch('/api/shipping/check-pincode', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            pinCode: cleaned,
+            cod: true,
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.providerConfigured) {
+            const liveRes: PinCodeCheckResult = {
+              checked: true,
+              serviceable: Boolean(data.serviceable),
+              pinCode: cleaned,
+              source: 'provider_api',
+              providerName: data.courierName || data.providerName || siteSettings.shippingProvider,
+              estimatedDays: data.estimatedDays || siteSettings.estimatedDeliveryDays,
+              codAvailable: data.codAvailable,
+              message: data.message,
+            };
+            setPinResult(liveRes);
+            return liveRes;
+          }
+        }
+        const policyRes = evaluateStorePinCodePolicy(cleaned, siteSettings);
+        setPinResult(policyRes);
+        return policyRes;
+      } catch {
+        const policyRes = evaluateStorePinCodePolicy(cleaned, siteSettings);
+        setPinResult(policyRes);
+        return policyRes;
+      } finally {
+        setCheckingPin(false);
+      }
+    },
+    [siteSettings]
+  );
+
+  useEffect(() => {
+    if (
+      pinCode.length === 6 &&
+      isValidIndianPinCode(pinCode) &&
+      lastCheckedPinRef.current !== pinCode
+    ) {
+      checkPinServiceability(pinCode);
+    }
+  }, [pinCode, checkPinServiceability]);
+
   const discountAmount = appliedPromo ? appliedPromo.discount : 0;
   const netAfterDiscount = Math.max(0, cartSubtotal - discountAmount);
   const shippingCost =
     netAfterDiscount >= siteSettings.freeShippingThreshold ? 0 : siteSettings.standardShippingCost;
   const finalTotal = netAfterDiscount + shippingCost;
+  const estimatedWindow = getEstimatedDeliveryRange(
+    pinResult?.estimatedDays || siteSettings.estimatedDeliveryDays
+  );
 
   const handleApplyPromo = async () => {
     setPromoError('');
@@ -75,7 +193,11 @@ export function CheckoutPage() {
       const result = await validatePromoCode(promoInput, cartSubtotal);
       if (result.valid && result.promo) {
         setAppliedPromo({ promo: result.promo, discount: result.discountAmount });
-        addToast('success', 'Promotion Applied', `${result.promo.code} saved you $${result.discountAmount}.`);
+        addToast(
+          'success',
+          'Promotion Applied',
+          `${result.promo.code} saved you ${formatINR(result.discountAmount)}.`
+        );
       } else {
         setAppliedPromo(null);
         setPromoError(result.error || 'Invalid promo code.');
@@ -87,24 +209,123 @@ export function CheckoutPage() {
 
   const handleSubmitOrder = async (e: React.FormEvent) => {
     e.preventDefault();
+
+    // Synchronous mutex prevents accidental double-clicks or duplicate submissions
+    if (submittingRef.current || placingOrder) return;
+
     if (!user) {
       addToast('error', 'Sign-In Required', 'Please sign in with Google to place a verified order.');
       return;
     }
     if (cart.length === 0) return;
 
+    if (siteSettings.deliveryAvailable === false) {
+      addToast('error', 'Delivery Paused', 'Deliveries are currently paused by the store.');
+      return;
+    }
+
+    if (customerName.trim().length < 2) {
+      addToast('error', 'Full Name Required', 'Please enter your full name (at least 2 characters).');
+      return;
+    }
+
+    if (!isValidIndianMobile(customerMobile)) {
+      addToast(
+        'error',
+        'Invalid Indian Mobile Number',
+        'Enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.'
+      );
+      return;
+    }
+
+    if ([houseNumber.trim(), streetArea.trim()].filter(Boolean).join(', ').length < 4) {
+      addToast(
+        'error',
+        'Complete Delivery Address',
+        'Please enter your house/flat number and street/area for delivery.'
+      );
+      return;
+    }
+
+    if (city.trim().length < 2) {
+      addToast('error', 'City Required', 'Please enter a valid Indian city name.');
+      return;
+    }
+
+    if (!stateRegion || !INDIA_STATES_AND_UTS.includes(stateRegion)) {
+      addToast('error', 'Select Indian State', 'Please select a valid Indian State or Union Territory.');
+      return;
+    }
+
+    if (!isValidIndianPinCode(pinCode)) {
+      addToast(
+        'error',
+        'Invalid Indian PIN Code',
+        'Enter a valid 6-digit Indian PIN code (starting with 1–9).'
+      );
+      return;
+    }
+
+    if (!codConfirmed) {
+      addToast(
+        'error',
+        'COD Confirmation Required',
+        'Please confirm that you agree to pay the order amount upon delivery.'
+      );
+      return;
+    }
+
+    submittingRef.current = true;
     setPlacingOrder(true);
     try {
+      const checkedPin =
+        pinResult && pinResult.pinCode === pinCode
+          ? pinResult
+          : await checkPinServiceability(pinCode);
+
+      if (!checkedPin.serviceable) {
+        addToast('error', 'PIN Code Not Serviceable', checkedPin.message);
+        return;
+      }
+
+      // Deterministic idempotency order ID per active checkout session prevents duplicate orders on retries
+      if (
+        !idempotentOrderRef.current ||
+        idempotentOrderRef.current.signature !== cartSignature
+      ) {
+        idempotentOrderRef.current = {
+          signature: cartSignature,
+          orderId: `ord-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
+        };
+      }
+      const idempotentOrderId = idempotentOrderRef.current.orderId;
+
+      const formattedPhone = formatIndianMobile(customerMobile);
+      const combinedAddress = [
+        houseNumber.trim(),
+        streetArea.trim(),
+        landmark.trim() ? `Near ${landmark.trim()}` : '',
+      ]
+        .filter(Boolean)
+        .join(', ');
+
+      const deliveryLabel = `${checkedPin.estimatedDays || siteSettings.estimatedDeliveryDays || '3–5 business days'} (${estimatedWindow})`;
+
       const result = await placeCustomerOrder({
+        orderId: idempotentOrderId,
         userId: user.uid,
         customerName,
         customerEmail,
-        customerPhone,
+        customerPhone: formattedPhone,
         shippingAddress: {
-          address,
-          city,
+          address: combinedAddress,
+          houseNumber: houseNumber.trim(),
+          streetArea: streetArea.trim(),
+          landmark: landmark.trim(),
+          city: city.trim(),
           state: stateRegion,
-          postalCode,
+          postalCode: pinCode.trim(),
+          pinCode: pinCode.trim(),
         },
         items: cart.map((c) => ({
           productId: c.productId,
@@ -119,37 +340,48 @@ export function CheckoutPage() {
         promoCode: appliedPromo?.promo.code || '',
         discountAmount,
         shippingCost,
-        paymentMethod,
         notes,
+        shippingProvider: checkedPin.providerName || siteSettings.shippingProvider || undefined,
+        estimatedDelivery: deliveryLabel,
       });
 
-      // Save customer shipping details to profile for next checkout
+      idempotentOrderRef.current = null;
+
       updateUserProfileFields(user.uid, {
-        displayName: customerName,
-        phone: customerPhone,
-        address,
-        city,
+        displayName: customerName.trim(),
+        phone: formattedPhone,
+        address: combinedAddress,
+        houseNumber: houseNumber.trim(),
+        streetArea: streetArea.trim(),
+        landmark: landmark.trim(),
+        city: city.trim(),
         state: stateRegion,
-        postalCode,
+        postalCode: pinCode.trim(),
+        pinCode: pinCode.trim(),
       }).catch(() => {});
 
       setPlacedReceipt({
         orderNumber: result.orderNumber,
-        total: finalTotal,
-        paymentMethod,
+        total: result.total,
+        estimatedDelivery: deliveryLabel,
       });
       clearCart();
-      addToast('success', 'Order Confirmed', `Order ${result.orderNumber} has been received.`);
+      addToast('success', 'Order Placed', `COD Order ${result.orderNumber} has been placed.`);
     } catch (err) {
       console.error('Order checkout error:', err);
+      const rawMsg = err instanceof Error ? err.message : '';
+      const isRawJson = rawMsg.trim().startsWith('{');
       addToast(
         'error',
-        'Order Verification Failed',
-        !isCatalogSeeded
-          ? 'Please sign in as the store admin once to initialize the Firestore product catalog before placing live orders.'
-          : 'Could not verify order totals against the server. Please refresh your bag and try again.'
+        'Checkout Could Not Be Completed',
+        !isRawJson && rawMsg
+          ? rawMsg
+          : !isCatalogSeeded
+            ? 'Please sign in as the store admin once to initialize the Firestore product catalog before placing live orders.'
+            : 'Could not verify order totals against the server. Please refresh your bag and try again.'
       );
     } finally {
+      submittingRef.current = false;
       setPlacingOrder(false);
     }
   };
@@ -162,38 +394,47 @@ export function CheckoutPage() {
             <CheckCircle2 className="w-6 h-6" />
           </div>
           <div className="space-y-2">
-            <p className="text-xs tracking-[0.2em] uppercase text-zinc-500">Order Confirmed</p>
+            <p className="text-xs tracking-[0.2em] uppercase text-zinc-500">Order Placed · India</p>
             <h1 className="font-display text-3xl sm:text-4xl font-medium text-zinc-950">
               Thank You for Your Order
             </h1>
             <p className="text-sm text-zinc-600">
-              Order <span className="font-mono font-semibold text-zinc-950">{placedReceipt.orderNumber}</span>{' '}
-              is now pending confirmation.
+              Order{' '}
+              <span className="font-mono font-semibold text-zinc-950">
+                {placedReceipt.orderNumber}
+              </span>{' '}
+              has been placed and is queued for dispatch across India.
             </p>
           </div>
 
-          <div className="bg-zinc-50 border border-zinc-200/80 rounded-xl p-4 text-left space-y-2 text-xs">
+          <div className="bg-zinc-50 border border-zinc-200/80 rounded-xl p-4 text-left space-y-2.5 text-xs">
             <div className="flex justify-between">
-              <span className="text-zinc-500">Total Amount</span>
+              <span className="text-zinc-500">Total Amount (INR)</span>
               <span className="font-mono font-semibold text-zinc-950 tabular-nums">
-                ${placedReceipt.total}
+                {formatINR(placedReceipt.total)}
               </span>
             </div>
             <div className="flex justify-between">
               <span className="text-zinc-500">Payment Method</span>
-              <span className="font-medium text-zinc-900">
-                {placedReceipt.paymentMethod === 'cod'
-                  ? 'Cash on Delivery'
-                  : 'Manually Verified Bank Transfer'}
+              <span className="font-medium text-zinc-900">Cash on Delivery (COD)</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-zinc-500">Payment Status</span>
+              <span className="font-medium text-amber-700">Pending</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-zinc-500">Order Status</span>
+              <span className="font-medium text-zinc-900">Placed</span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="text-zinc-500 shrink-0">Estimated Delivery</span>
+              <span className="font-medium text-zinc-900 text-right">
+                {placedReceipt.estimatedDelivery}
               </span>
             </div>
-            {placedReceipt.paymentMethod === 'bank_transfer' && (
-              <p className="text-zinc-600 pt-2 border-t border-zinc-200 leading-relaxed">
-                Our concierge team will verify your transfer reference against order{' '}
-                <span className="font-mono">{placedReceipt.orderNumber}</span> and update your
-                order status once confirmed.
-              </p>
-            )}
+            <div className="pt-2 border-t border-zinc-200 text-zinc-600">
+              Payment will be collected at the time of delivery.
+            </div>
           </div>
 
           <div className="flex flex-col sm:flex-row gap-3 pt-2">
@@ -243,7 +484,24 @@ export function CheckoutPage() {
           <span>Return to Collection</span>
         </button>
 
-        <h1 className="font-display text-3xl sm:text-4xl font-medium text-zinc-950 mb-6 sm:mb-10">Checkout</h1>
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 mb-6 sm:mb-10">
+          <div>
+            <h1 className="font-display text-3xl sm:text-4xl font-medium text-zinc-950">
+              Checkout
+            </h1>
+            <p className="text-xs text-zinc-500 mt-1">
+              India (INR ₹) · Estimated delivery: {siteSettings.estimatedDeliveryDays || '3–5 business days'} ({estimatedWindow})
+            </p>
+          </div>
+          <div className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-white border border-zinc-200 text-xs font-medium text-zinc-800 w-fit">
+            <Truck className="w-3.5 h-3.5 text-zinc-900 shrink-0" />
+            <span>
+              {siteSettings.deliveryAvailable === false
+                ? 'Deliveries Temporarily Paused'
+                : 'Delivery Available Across India'}
+            </span>
+          </div>
+        </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 sm:gap-10 items-start">
           {/* Left Form */}
@@ -255,7 +513,7 @@ export function CheckoutPage() {
                     Sign in to Place Your Order
                   </h2>
                   <p className="text-xs text-zinc-500 mt-1">
-                    Verified Google authentication protects your order history, live tracking, and server-validated pricing.
+                    Verified Google authentication protects your order history, live tracking, and server-validated INR pricing.
                   </p>
                 </div>
                 <button
@@ -273,7 +531,7 @@ export function CheckoutPage() {
               onSubmit={handleSubmitOrder}
               className="bg-white border border-zinc-200/80 rounded-2xl p-4 sm:p-8 space-y-7 sm:space-y-8"
             >
-              {/* Contact Details */}
+              {/* 1. Contact Details */}
               <div className="space-y-4">
                 <h2 className="text-sm font-semibold uppercase tracking-wider text-zinc-900">
                   1. Contact Details
@@ -290,9 +548,36 @@ export function CheckoutPage() {
                       maxLength={100}
                       value={customerName}
                       onChange={(e) => setCustomerName(e.target.value)}
-                      placeholder="Marcus Vance"
+                      placeholder="Aarav Sharma"
                       className="w-full px-3.5 py-2.5 text-base sm:text-sm border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
                     />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-700 mb-1.5">
+                      Mobile Number (India +91) *
+                    </label>
+                    <div className="flex items-stretch">
+                      <span className="inline-flex items-center px-3 text-xs font-mono font-medium bg-zinc-100 border border-r-0 border-zinc-300 rounded-l-lg text-zinc-700 select-none">
+                        +91
+                      </span>
+                      <input
+                        type="tel"
+                        inputMode="numeric"
+                        required
+                        maxLength={10}
+                        value={customerMobile}
+                        onChange={(e) =>
+                          setCustomerMobile(e.target.value.replace(/\D/g, '').slice(0, 10))
+                        }
+                        placeholder="9876543210"
+                        className="w-full min-w-0 px-3.5 py-2.5 text-base sm:text-sm font-mono border border-zinc-300 rounded-r-lg focus:outline-none focus:border-zinc-950 placeholder:font-sans"
+                      />
+                    </div>
+                    {customerMobile.length > 0 && !isValidIndianMobile(customerMobile) && (
+                      <p className="text-[11px] text-red-600 mt-1">
+                        Enter a valid 10-digit Indian mobile number (starts with 6–9).
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-zinc-700 mb-1.5">
@@ -304,51 +589,70 @@ export function CheckoutPage() {
                       maxLength={120}
                       value={customerEmail}
                       onChange={(e) => setCustomerEmail(e.target.value)}
-                      placeholder="marcus@example.com"
-                      className="w-full px-3.5 py-2.5 text-base sm:text-sm border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-zinc-700 mb-1.5">
-                      Phone Number *
-                    </label>
-                    <input
-                      type="tel"
-                      required
-                      minLength={6}
-                      maxLength={30}
-                      value={customerPhone}
-                      onChange={(e) => setCustomerPhone(e.target.value)}
-                      placeholder="+1 (212) 555-0148"
+                      placeholder="aarav@example.in"
                       className="w-full px-3.5 py-2.5 text-base sm:text-sm border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
                     />
                   </div>
                 </div>
               </div>
 
-              {/* Shipping Address */}
+              {/* 2. India Delivery Address */}
               <div className="space-y-4 pt-6 border-t border-zinc-200/80">
-                <h2 className="text-sm font-semibold uppercase tracking-wider text-zinc-900">
-                  2. Delivery Address
-                </h2>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-sm font-semibold uppercase tracking-wider text-zinc-900">
+                    2. India Delivery Address
+                  </h2>
+                  <span className="text-[11px] text-zinc-500">Country: India</span>
+                </div>
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  <div className="sm:col-span-2">
+                  <div>
                     <label className="block text-xs font-medium text-zinc-700 mb-1.5">
-                      Street Address *
+                      House / Flat Number *
                     </label>
                     <input
                       type="text"
                       required
-                      minLength={4}
-                      maxLength={200}
-                      value={address}
-                      onChange={(e) => setAddress(e.target.value)}
-                      placeholder="142 Mercer Street, Apt 4B"
+                      minLength={1}
+                      maxLength={100}
+                      value={houseNumber}
+                      onChange={(e) => setHouseNumber(e.target.value)}
+                      placeholder="Flat 402, Sea Breeze Residency"
                       className="w-full px-3.5 py-2.5 text-base sm:text-sm border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-zinc-700 mb-1.5">City *</label>
+                    <label className="block text-xs font-medium text-zinc-700 mb-1.5">
+                      Street / Area *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={3}
+                      maxLength={160}
+                      value={streetArea}
+                      onChange={(e) => setStreetArea(e.target.value)}
+                      placeholder="14th Road, Bandra West"
+                      className="w-full px-3.5 py-2.5 text-base sm:text-sm border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs font-medium text-zinc-700 mb-1.5">
+                      Landmark (Optional)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={120}
+                      value={landmark}
+                      onChange={(e) => setLandmark(e.target.value)}
+                      placeholder="Near Pali Hill Circle"
+                      className="w-full px-3.5 py-2.5 text-base sm:text-sm border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-zinc-700 mb-1.5">
+                      City *
+                    </label>
                     <input
                       type="text"
                       required
@@ -356,39 +660,63 @@ export function CheckoutPage() {
                       maxLength={80}
                       value={city}
                       onChange={(e) => setCity(e.target.value)}
-                      placeholder="New York"
+                      placeholder="Mumbai"
                       className="w-full px-3.5 py-2.5 text-base sm:text-sm border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
                     />
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-zinc-700 mb-1.5">
-                      State / Province *
+                      State / Union Territory *
                     </label>
-                    <input
-                      type="text"
+                    <select
                       required
-                      minLength={2}
-                      maxLength={80}
                       value={stateRegion}
                       onChange={(e) => setStateRegion(e.target.value)}
-                      placeholder="NY"
-                      className="w-full px-3.5 py-2.5 text-base sm:text-sm border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
-                    />
+                      className="w-full px-3.5 py-2.5 text-base sm:text-sm bg-white border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
+                    >
+                      <option value="">Select Indian State / UT</option>
+                      {INDIA_STATES_AND_UTS.map((st) => (
+                        <option key={st} value={st}>
+                          {st}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-zinc-700 mb-1.5">
-                      Postal Code *
+                      PIN Code (6 Digits) *
                     </label>
-                    <input
-                      type="text"
-                      required
-                      minLength={3}
-                      maxLength={20}
-                      value={postalCode}
-                      onChange={(e) => setPostalCode(e.target.value)}
-                      placeholder="10012"
-                      className="w-full px-3.5 py-2.5 text-base sm:text-sm border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
-                    />
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        required
+                        maxLength={6}
+                        value={pinCode}
+                        onChange={(e) => {
+                          const next = e.target.value.replace(/\D/g, '').slice(0, 6);
+                          setPinCode(next);
+                          if (pinResult && pinResult.pinCode !== next) {
+                            setPinResult(null);
+                          }
+                        }}
+                        placeholder="400050"
+                        className="flex-1 min-w-0 px-3.5 py-2.5 text-base sm:text-sm font-mono border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950 placeholder:font-sans"
+                      />
+                      <button
+                        type="button"
+                        disabled={checkingPin || pinCode.length !== 6}
+                        onClick={() => checkPinServiceability(pinCode)}
+                        className="px-3.5 py-2 text-xs font-medium bg-zinc-900 text-white rounded-lg hover:bg-zinc-800 disabled:opacity-40 cursor-pointer shrink-0 inline-flex items-center gap-1.5"
+                      >
+                        {checkingPin ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <MapPin className="w-3.5 h-3.5" />
+                        )}
+                        <span>Check</span>
+                      </button>
+                    </div>
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-zinc-700 mb-1.5">
@@ -399,54 +727,76 @@ export function CheckoutPage() {
                       maxLength={500}
                       value={notes}
                       onChange={(e) => setNotes(e.target.value)}
-                      placeholder="Leave with doorman"
+                      placeholder="Call before delivery / Leave at security gate"
                       className="w-full px-3.5 py-2.5 text-base sm:text-sm border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
                     />
                   </div>
                 </div>
+
+                {pinResult && (
+                  <div
+                    className={`rounded-xl px-4 py-3 border text-xs flex items-start gap-2.5 ${
+                      pinResult.serviceable
+                        ? 'bg-emerald-50/70 border-emerald-200 text-emerald-800'
+                        : 'bg-red-50/70 border-red-200 text-red-700'
+                    }`}
+                  >
+                    {pinResult.serviceable ? (
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                    ) : (
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    )}
+                    <div>
+                      <p className="font-medium">{pinResult.message}</p>
+                      {pinResult.serviceable && (
+                        <p className="text-[11px] opacity-90 mt-0.5">
+                          Estimated delivery window: {estimatedWindow}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
-              {/* Payment Method */}
+              {/* 3. Payment Method (Cash on Delivery Only) */}
               <div className="space-y-4 pt-6 border-t border-zinc-200/80">
                 <h2 className="text-sm font-semibold uppercase tracking-wider text-zinc-900">
                   3. Payment Method
                 </h2>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setPaymentMethod('cod')}
-                    className={`p-4 rounded-xl border text-left transition-all cursor-pointer ${
-                      paymentMethod === 'cod'
-                        ? 'border-zinc-950 bg-zinc-50 ring-1 ring-zinc-950'
-                        : 'border-zinc-200 hover:border-zinc-400'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2.5 font-medium text-sm text-zinc-950">
-                      <Banknote className="w-4 h-4" />
-                      <span>Cash on Delivery</span>
-                    </div>
-                    <p className="text-xs text-zinc-500 mt-1.5 leading-relaxed">
-                      Pay in cash or courier terminal upon receiving your parcel.
-                    </p>
-                  </button>
 
-                  <button
-                    type="button"
-                    onClick={() => setPaymentMethod('bank_transfer')}
-                    className={`p-4 rounded-xl border text-left transition-all cursor-pointer ${
-                      paymentMethod === 'bank_transfer'
-                        ? 'border-zinc-950 bg-zinc-50 ring-1 ring-zinc-950'
-                        : 'border-zinc-200 hover:border-zinc-400'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2.5 font-medium text-sm text-zinc-950">
-                      <Building2 className="w-4 h-4" />
-                      <span>Verified Bank Transfer</span>
+                <div className="p-4 sm:p-5 rounded-xl border border-zinc-950 bg-zinc-50/90 ring-1 ring-zinc-950/90 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <div className="w-9 h-9 rounded-lg bg-zinc-950 text-white flex items-center justify-center shrink-0">
+                        <Banknote className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <p className="text-xs font-semibold tracking-[0.14em] uppercase text-zinc-950">
+                          CASH ON DELIVERY
+                        </p>
+                        <p className="text-xs text-zinc-600 mt-0.5">
+                          Pay securely when your order arrives at your doorstep.
+                        </p>
+                      </div>
                     </div>
-                    <p className="text-xs text-zinc-500 mt-1.5 leading-relaxed">
-                      Transfer directly and our concierge manually verifies payment before dispatch.
-                    </p>
-                  </button>
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      <span>Selected</span>
+                    </span>
+                  </div>
+
+                  <label className="flex items-start gap-3 pt-3 border-t border-zinc-200/80 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      required
+                      checked={codConfirmed}
+                      onChange={(e) => setCodConfirmed(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 rounded border-zinc-400 text-zinc-950 focus:ring-zinc-950 cursor-pointer shrink-0"
+                    />
+                    <span className="text-xs font-medium text-zinc-800 leading-relaxed">
+                      I agree to pay the order amount upon delivery.
+                    </span>
+                  </label>
                 </div>
               </div>
             </form>
@@ -474,7 +824,7 @@ export function CheckoutPage() {
                     </p>
                   </div>
                   <span className="text-sm font-mono tabular-nums font-medium text-zinc-950">
-                    ${item.price * item.quantity}
+                    {formatINR(item.price * item.quantity)}
                   </span>
                 </li>
               ))}
@@ -507,7 +857,8 @@ export function CheckoutPage() {
               {appliedPromo && (
                 <div className="flex items-center justify-between text-xs text-emerald-700 pt-1">
                   <span>
-                    Code <span className="font-mono font-semibold">{appliedPromo.promo.code}</span> applied
+                    Code <span className="font-mono font-semibold">{appliedPromo.promo.code}</span>{' '}
+                    applied
                   </span>
                   <button
                     type="button"
@@ -527,40 +878,49 @@ export function CheckoutPage() {
             <div className="pt-4 border-t border-zinc-200/80 space-y-2.5 text-sm">
               <div className="flex justify-between text-zinc-600">
                 <span>Subtotal</span>
-                <span className="font-mono tabular-nums">${cartSubtotal}</span>
+                <span className="font-mono tabular-nums">{formatINR(cartSubtotal)}</span>
               </div>
               {discountAmount > 0 && (
                 <div className="flex justify-between text-emerald-700">
                   <span>Discount ({appliedPromo?.promo.code})</span>
-                  <span className="font-mono tabular-nums">-${discountAmount}</span>
+                  <span className="font-mono tabular-nums">-{formatINR(discountAmount)}</span>
                 </div>
               )}
               <div className="flex justify-between text-zinc-600">
-                <span>Shipping</span>
+                <span>Shipping (India)</span>
                 <span className="font-mono tabular-nums">
-                  {shippingCost === 0 ? 'Complimentary' : `$${shippingCost}`}
+                  {shippingCost === 0 ? 'Free' : formatINR(shippingCost)}
                 </span>
               </div>
-              <div className="flex justify-between text-lg font-semibold text-zinc-950 pt-3 border-t border-zinc-200">
-                <span>Total Due</span>
-                <span className="font-mono tabular-nums">${finalTotal}</span>
+              <div className="flex justify-between text-zinc-600">
+                <span>Payment Method</span>
+                <span className="font-medium text-zinc-900">Cash on Delivery</span>
               </div>
+              <div className="flex justify-between text-lg font-semibold text-zinc-950 pt-3 border-t border-zinc-200">
+                <span>Payable on Delivery</span>
+                <span className="font-mono tabular-nums">{formatINR(finalTotal)}</span>
+              </div>
+              <p className="text-[11px] text-zinc-500">
+                Inclusive of all applicable Indian taxes · {formatINR(finalTotal, { decimals: true })} INR
+              </p>
             </div>
 
             <button
               type="submit"
               form="checkout-form"
-              disabled={placingOrder || !user}
-              className="w-full py-3.5 px-6 bg-zinc-950 text-white text-sm font-medium rounded-lg hover:bg-zinc-800 transition-colors disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2 cursor-pointer"
+              disabled={placingOrder || !user || !codConfirmed || siteSettings.deliveryAvailable === false}
+              className="w-full py-3.5 px-6 bg-zinc-950 text-white text-sm font-semibold tracking-[0.12em] uppercase rounded-lg hover:bg-zinc-800 transition-colors disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center gap-2 cursor-pointer"
             >
-              <Lock className="w-4 h-4" />
-              <span>
-                {placingOrder ? 'Validating & Placing Order...' : `Place Order — $${finalTotal}`}
-              </span>
+              {placingOrder ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Lock className="w-4 h-4" />
+              )}
+              <span>{placingOrder ? 'Placing Order...' : 'PLACE ORDER'}</span>
             </button>
 
             <p className="text-[11px] text-zinc-500 text-center leading-relaxed">
-              Prices and promotions are cryptographically validated server-side against live Firestore catalog records.
+              Pay securely in cash when your order arrives at your doorstep. Prices and promo codes are verified server-side.
             </p>
           </aside>
         </div>

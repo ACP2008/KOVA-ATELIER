@@ -1,9 +1,16 @@
 import React from 'react';
 import { MessageCircle } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
+import {
+  formatINR,
+  formatIndianMobile,
+  formatIndianWhatsAppDigits,
+} from '../../lib/indiaLocale';
 
 export function Footer() {
   const { siteSettings, navigate } = useStore();
+  const formattedPhone = siteSettings.contactPhone ? formatIndianMobile(siteSettings.contactPhone) : '';
+  const whatsappDigits = formatIndianWhatsAppDigits(siteSettings.whatsappNumber);
 
   return (
     <footer className="bg-zinc-950 text-zinc-300 border-t border-zinc-900">
@@ -20,8 +27,17 @@ export function Footer() {
               {siteSettings.tagline}
             </p>
             <div className="text-xs text-zinc-500 space-y-1 pt-1 sm:pt-2">
-              <p className="break-all">{siteSettings.contactEmail}</p>
-              <p className="font-mono tabular-nums">{siteSettings.contactPhone}</p>
+              {siteSettings.contactEmail && (
+                <p className="break-all">{siteSettings.contactEmail}</p>
+              )}
+              {formattedPhone && (
+                <p className="font-mono tabular-nums">{formattedPhone}</p>
+              )}
+              {siteSettings.businessAddress && (
+                <p className="text-zinc-500 leading-relaxed pt-0.5 max-w-xs">
+                  {siteSettings.businessAddress}
+                </p>
+              )}
             </div>
           </div>
 
@@ -140,9 +156,9 @@ export function Footer() {
                   X / Journal
                 </a>
               )}
-              {siteSettings.whatsappNumber && (
+              {whatsappDigits && (
                 <a
-                  href={`https://wa.me/${siteSettings.whatsappNumber.replace(/\D/g, '')}`}
+                  href={`https://wa.me/${whatsappDigits}`}
                   target="_blank"
                   rel="noreferrer"
                   className="hover:text-white transition-colors"
@@ -156,7 +172,9 @@ export function Footer() {
 
         <div className="pt-6 sm:pt-8 pb-14 sm:pb-0 flex flex-col sm:flex-row items-center justify-between gap-3 sm:gap-4 text-xs text-zinc-500 text-center sm:text-left">
           <p>© {new Date().getFullYear()} {siteSettings.storeName}. All rights reserved.</p>
-          <p>Complimentary express shipping over ${siteSettings.freeShippingThreshold} · Cash on Delivery & Verified Transfer</p>
+          <p>
+            India (INR ₹) · Free delivery across India over {formatINR(siteSettings.freeShippingThreshold)} · Cash on Delivery (COD)
+          </p>
         </div>
       </div>
     </footer>
@@ -167,7 +185,7 @@ export function WhatsAppButton() {
   const { siteSettings, route } = useStore();
   if (route.name === 'admin' || !siteSettings.whatsappNumber) return null;
 
-  const digits = siteSettings.whatsappNumber.replace(/\D/g, '');
+  const digits = formatIndianWhatsAppDigits(siteSettings.whatsappNumber);
   if (!digits) return null;
 
   return (

@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { AlertTriangle, History, SlidersHorizontal, X } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
 import { adjustProductVariantStock } from '../../lib/firestoreService';
+import { formatIndiaDateTime } from '../../lib/indiaLocale';
 import { Product } from '../../types';
 import { ResilientImage } from '../ui/ResilientImage';
 
@@ -213,7 +214,7 @@ export function AdminInventory({ globalSearch }: AdminInventoryProps) {
                 {adminInventoryLogs.map((log) => (
                   <tr key={log.id}>
                     <td className="py-3 pr-4 font-mono text-zinc-500 whitespace-nowrap">
-                      {new Date(log.createdAt).toLocaleString()}
+                      {formatIndiaDateTime(log.createdAt)}
                     </td>
                     <td className="py-3 px-3 font-medium text-zinc-950 dark:text-white">
                       {log.productName}

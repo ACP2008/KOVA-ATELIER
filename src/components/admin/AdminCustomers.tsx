@@ -1,6 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import { Eye, X } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
+import {
+  formatINR,
+  formatIndiaDate,
+  formatIndianAddressLines,
+  formatIndianMobile,
+} from '../../lib/indiaLocale';
 import { Order, UserProfile } from '../../types';
 
 interface AdminCustomersProps {
@@ -78,13 +84,13 @@ export function AdminCustomers({ globalSearch }: AdminCustomersProps) {
                     </td>
                     <td className="py-3.5 px-3 text-zinc-600 dark:text-zinc-400">{c.profile.email}</td>
                     <td className="py-3.5 px-3 font-mono text-zinc-500">
-                      {c.profile.phone || '—'}
+                      {c.profile.phone ? formatIndianMobile(c.profile.phone) : '—'}
                     </td>
                     <td className="py-3.5 px-3 text-right font-mono tabular-nums">
                       {c.orders.length}
                     </td>
                     <td className="py-3.5 px-3 text-right font-mono font-semibold tabular-nums text-zinc-950 dark:text-white">
-                      ${c.totalSpent.toLocaleString()}
+                      {formatINR(c.totalSpent)}
                     </td>
                     <td className="py-3.5 px-5 text-right">
                       <button
@@ -129,14 +135,31 @@ export function AdminCustomers({ globalSearch }: AdminCustomersProps) {
             <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-6">
               <div className="p-4 rounded-xl bg-zinc-50 dark:bg-zinc-800/50 border border-zinc-200/70 dark:border-zinc-800 space-y-1.5">
                 <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
-                  Contact & Saved Address
+                  Contact &amp; India Address
                 </p>
-                <p className="font-mono">{selectedCustomer.profile.phone || 'No phone on file'}</p>
-                <p className="text-zinc-600 dark:text-zinc-400">
-                  {selectedCustomer.profile.address
-                    ? `${selectedCustomer.profile.address}, ${selectedCustomer.profile.city}, ${selectedCustomer.profile.state} ${selectedCustomer.profile.postalCode}`
-                    : 'No shipping address saved yet.'}
+                <p className="font-mono">
+                  {selectedCustomer.profile.phone
+                    ? formatIndianMobile(selectedCustomer.profile.phone)
+                    : 'No mobile number on file'}
                 </p>
+                <div className="text-zinc-600 dark:text-zinc-400 space-y-0.5">
+                  {selectedCustomer.profile.address ||
+                  selectedCustomer.profile.streetArea ||
+                  selectedCustomer.profile.city ? (
+                    formatIndianAddressLines({
+                      address: selectedCustomer.profile.address,
+                      houseNumber: selectedCustomer.profile.houseNumber,
+                      streetArea: selectedCustomer.profile.streetArea,
+                      landmark: selectedCustomer.profile.landmark,
+                      city: selectedCustomer.profile.city,
+                      state: selectedCustomer.profile.state,
+                      postalCode: selectedCustomer.profile.postalCode,
+                      pinCode: selectedCustomer.profile.pinCode,
+                    }).map((line, i) => <p key={i}>{line}</p>)
+                  ) : (
+                    <p>No shipping address saved yet.</p>
+                  )}
+                </div>
               </div>
 
               <div className="space-y-3">
@@ -157,12 +180,12 @@ export function AdminCustomers({ globalSearch }: AdminCustomersProps) {
                             {order.orderNumber}
                           </p>
                           <p className="text-zinc-500 mt-0.5">
-                            {new Date(order.createdAt).toLocaleDateString()} · {order.items.length} item(s) ·{' '}
+                            {formatIndiaDate(order.createdAt)} · {order.items.length} item(s) ·{' '}
                             {order.status}
                           </p>
                         </div>
                         <span className="font-mono font-semibold text-sm tabular-nums">
-                          ${order.total}
+                          {formatINR(order.total)}
                         </span>
                       </div>
                     ))}

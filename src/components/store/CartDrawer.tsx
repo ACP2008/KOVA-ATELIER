@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
 import { ArrowRight, Minus, Plus, ShoppingBag, Trash2, X } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
+import { formatINR } from '../../lib/indiaLocale';
 import { ResilientImage } from '../ui/ResilientImage';
 
 export function CartDrawer() {
@@ -27,7 +28,7 @@ export function CartDrawer() {
 
   if (!cartOpen) return null;
 
-  const threshold = siteSettings.freeShippingThreshold || 200;
+  const threshold = siteSettings.freeShippingThreshold || 999;
   const remainingForFree = Math.max(0, threshold - cartSubtotal);
   const shippingPreview = cart.length === 0 ? 0 : remainingForFree === 0 ? 0 : siteSettings.standardShippingCost;
   const totalSavings = cart.reduce(
@@ -63,11 +64,11 @@ export function CartDrawer() {
           <div className="px-4 sm:px-6 py-3 bg-zinc-50 border-b border-zinc-200/80 space-y-2 shrink-0">
             <p className="text-xs text-zinc-700">
               {remainingForFree === 0 ? (
-                <span>Your order qualifies for complimentary express shipping.</span>
+                <span>Your order qualifies for free delivery across India.</span>
               ) : (
                 <span>
-                  Add <span className="font-mono font-medium">${remainingForFree}</span> more for
-                  complimentary express shipping.
+                  Add <span className="font-mono font-medium">{formatINR(remainingForFree)}</span> more for
+                  free delivery across India.
                 </span>
               )}
             </p>
@@ -170,11 +171,11 @@ export function CartDrawer() {
 
                       <div className="text-right font-mono tabular-nums text-sm">
                         <span className="font-medium text-zinc-950">
-                          ${item.price * item.quantity}
+                          {formatINR(item.price * item.quantity)}
                         </span>
                         {item.originalPrice > item.price && (
                           <span className="block text-[11px] text-zinc-400 line-through">
-                            ${item.originalPrice * item.quantity}
+                            {formatINR(item.originalPrice * item.quantity)}
                           </span>
                         )}
                       </div>
@@ -192,23 +193,23 @@ export function CartDrawer() {
             <div className="space-y-2 text-sm">
               <div className="flex justify-between text-zinc-600">
                 <span>Subtotal</span>
-                <span className="font-mono tabular-nums">${cartSubtotal}</span>
+                <span className="font-mono tabular-nums">{formatINR(cartSubtotal)}</span>
               </div>
               {totalSavings > 0 && (
                 <div className="flex justify-between text-emerald-700 text-xs">
                   <span>Sale Savings</span>
-                  <span className="font-mono tabular-nums">-${totalSavings}</span>
+                  <span className="font-mono tabular-nums">-{formatINR(totalSavings)}</span>
                 </div>
               )}
               <div className="flex justify-between text-zinc-600">
                 <span>Estimated Shipping</span>
                 <span className="font-mono tabular-nums">
-                  {shippingPreview === 0 ? 'Complimentary' : `$${shippingPreview}`}
+                  {shippingPreview === 0 ? 'Free' : formatINR(shippingPreview)}
                 </span>
               </div>
               <div className="flex justify-between text-base font-semibold text-zinc-950 pt-2 border-t border-zinc-200">
-                <span>Total</span>
-                <span className="font-mono tabular-nums">${cartSubtotal + shippingPreview}</span>
+                <span>Total (INR)</span>
+                <span className="font-mono tabular-nums">{formatINR(cartSubtotal + shippingPreview)}</span>
               </div>
             </div>
 

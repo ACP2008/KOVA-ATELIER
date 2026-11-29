@@ -1,12 +1,24 @@
 import React, { useMemo, useState } from 'react';
-import { Eye, X } from 'lucide-react';
+import { Eye, Truck, X } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
 import { updateOrderByAdmin } from '../../lib/firestoreService';
+import {
+  formatINR,
+  formatIndiaDate,
+  formatIndiaDateTime,
+  formatIndianAddressLines,
+  formatIndianMobile,
+  getPaymentMethodLabel,
+  getPaymentMethodShortLabel,
+  INDIA_SHIPPING_PROVIDERS,
+  normalizeOrderStatusForTracking,
+  normalizePaymentStatus,
+} from '../../lib/indiaLocale';
 import { Order, OrderStatus, PaymentStatus } from '../../types';
 import { ResilientImage } from '../ui/ResilientImage';
 
 const ORDER_STATUSES: OrderStatus[] = [
-  'Pending',
+  'Placed',
   'Confirmed',
   'Processing',
   'Shipped',
@@ -14,7 +26,7 @@ const ORDER_STATUSES: OrderStatus[] = [
   'Cancelled',
 ];
 
-const PAYMENT_STATUSES: PaymentStatus[] = ['pending', 'verified', 'refunded'];
+const PAYMENT_STATUSES: ('Pending' | 'Paid' | 'Failed')[] = ['Pending', 'Paid', 'Failed'];
 
 interface AdminOrdersProps {
   globalSearch: string;
@@ -26,22 +38,35 @@ export function AdminOrders({ globalSearch }: AdminOrdersProps) {
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [updatingId, setUpdatingId] = useState<string | null>(null);
   const [adminNotes, setAdminNotes] = useState('');
+  const [shippingProvider, setShippingProvider] = useState('');
+  const [trackingNumber, setTrackingNumber] = useState('');
+  const [estimatedDelivery, setEstimatedDelivery] = useState('');
 
   const filteredOrders = useMemo(() => {
     const q = globalSearch.trim().toLowerCase();
     return adminOrders.filter((o) => {
-      if (statusFilter !== 'All' && o.status !== statusFilter) return false;
+      const normalizedStatus = normalizeOrderStatusForTracking(o.status);
+      if (statusFilter !== 'All' && normalizedStatus !== statusFilter) return false;
       if (
         q &&
         !o.orderNumber.toLowerCase().includes(q) &&
         !o.customerName.toLowerCase().includes(q) &&
-        !o.customerEmail.toLowerCase().includes(q)
+        !o.customerEmail.toLowerCase().includes(q) &&
+        !(o.shippingAddress.pinCode || o.shippingAddress.postalCode || '').includes(q)
       ) {
         return false;
       }
       return true;
     });
   }, [adminOrders, statusFilter, globalSearch]);
+
+  const openOrderDrawer = (order: Order) => {
+    setSelectedOrder(order);
+    setAdminNotes(order.notes || '');
+    setShippingProvider(order.shippingProvider || '');
+    setTrackingNumber(order.trackingNumber || '');
+    setEstimatedDelivery(order.estimatedDelivery || '');
+  };
 
   const handleStatusChange = async (order: Order, nextStatus: OrderStatus) => {
     setUpdatingId(order.id);
@@ -73,15 +98,30 @@ export function AdminOrders({ globalSearch }: AdminOrdersProps) {
     }
   };
 
-  const handleSaveNotes = async () => {
+  const handleSaveShippingAndNotes = async () => {
     if (!selectedOrder) return;
     setUpdatingId(selectedOrder.id);
     try {
-      await updateOrderByAdmin(selectedOrder, { notes: adminNotes });
-      setSelectedOrder({ ...selectedOrder, notes: adminNotes });
-      addToast('success', 'Order Notes Saved', `Updated notes on ${selectedOrder.orderNumber}.`);
+      await updateOrderByAdmin(selectedOrder, {
+        notes: adminNotes,
+        shippingProvider,
+        trackingNumber,
+        estimatedDelivery,
+      });
+      setSelectedOrder({
+        ...selectedOrder,
+        notes: adminNotes,
+        shippingProvider: shippingProvider.trim(),
+        trackingNumber: trackingNumber.trim(),
+        estimatedDelivery: estimatedDelivery.trim(),
+      });
+      addToast(
+        'success',
+        'Fulfillment Updated',
+        `Saved courier tracking and notes on ${selectedOrder.orderNumber}.`
+      );
     } catch {
-      addToast('error', 'Save Failed', 'Could not save notes.');
+      addToast('error', 'Save Failed', 'Could not save shipping details or notes.');
     } finally {
       setUpdatingId(null);
     }
@@ -94,7 +134,7 @@ export function AdminOrders({ globalSearch }: AdminOrdersProps) {
           Order Management
         </h1>
         <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
-          Verify payments, update fulfillment statuses, and inspect customer shipments.
+          Manage Cash on Delivery (COD) orders, mark payments Paid upon collection, and update India courier tracking.
         </p>
       </div>
 
@@ -133,73 +173,86 @@ export function AdminOrders({ globalSearch }: AdminOrdersProps) {
                 <tr className="border-b border-zinc-200/80 dark:border-zinc-800 text-zinc-500">
                   <th className="py-3.5 px-5 font-medium">Order #</th>
                   <th className="py-3.5 px-3 font-medium">Customer</th>
-                  <th className="py-3.5 px-3 font-medium">Date</th>
-                  <th className="py-3.5 px-3 font-medium">Payment</th>
-                  <th className="py-3.5 px-3 font-medium">Fulfillment</th>
-                  <th className="py-3.5 px-3 text-right font-medium">Amount</th>
+                  <th className="py-3.5 px-3 font-medium">Date (IST)</th>
+                  <th className="py-3.5 px-3 font-medium">Method</th>
+                  <th className="py-3.5 px-3 font-medium">Payment Status</th>
+                  <th className="py-3.5 px-3 font-medium">Order Status</th>
+                  <th className="py-3.5 px-3 text-right font-medium">Amount (INR)</th>
                   <th className="py-3.5 px-5 text-right font-medium">Details</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800/70">
-                {filteredOrders.map((order) => (
-                  <tr key={order.id} className="hover:bg-zinc-50/70 dark:hover:bg-zinc-800/40">
-                    <td className="py-3.5 px-5 font-mono font-semibold text-zinc-950 dark:text-white whitespace-nowrap">
-                      {order.orderNumber}
-                    </td>
-                    <td className="py-3.5 px-3">
-                      <p className="font-medium text-zinc-900 dark:text-zinc-100">{order.customerName}</p>
-                      <p className="text-[11px] text-zinc-500">{order.customerEmail}</p>
-                    </td>
-                    <td className="py-3.5 px-3 font-mono text-zinc-500 whitespace-nowrap">
-                      {new Date(order.createdAt).toLocaleDateString()}
-                    </td>
-                    <td className="py-3.5 px-3">
-                      <select
-                        disabled={updatingId === order.id}
-                        value={order.paymentStatus}
-                        onChange={(e) =>
-                          handlePaymentStatusChange(order, e.target.value as PaymentStatus)
-                        }
-                        className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs capitalize cursor-pointer"
-                      >
-                        {PAYMENT_STATUSES.map((ps) => (
-                          <option key={ps} value={ps}>
-                            {ps} ({order.paymentMethod === 'cod' ? 'COD' : 'Transfer'})
-                          </option>
-                        ))}
-                      </select>
-                    </td>
-                    <td className="py-3.5 px-3">
-                      <select
-                        disabled={updatingId === order.id}
-                        value={order.status}
-                        onChange={(e) => handleStatusChange(order, e.target.value as OrderStatus)}
-                        className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-medium cursor-pointer"
-                      >
-                        {ORDER_STATUSES.map((st) => (
-                          <option key={st} value={st}>
-                            {st}
-                          </option>
-                        ))}
-                      </select>
-                    </td>
-                    <td className="py-3.5 px-3 text-right font-mono font-semibold tabular-nums text-zinc-950 dark:text-white">
-                      ${order.total}
-                    </td>
-                    <td className="py-3.5 px-5 text-right">
-                      <button
-                        onClick={() => {
-                          setSelectedOrder(order);
-                          setAdminNotes(order.notes || '');
-                        }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:border-zinc-900 dark:hover:border-zinc-300 text-xs cursor-pointer"
-                      >
-                        <Eye className="w-3.5 h-3.5" />
-                        <span>Inspect</span>
-                      </button>
-                    </td>
-                  </tr>
-                ))}
+                {filteredOrders.map((order) => {
+                  const normalizedPay = normalizePaymentStatus(order.paymentStatus);
+                  const normalizedOrdStatus = normalizeOrderStatusForTracking(order.status);
+                  return (
+                    <tr key={order.id} className="hover:bg-zinc-50/70 dark:hover:bg-zinc-800/40">
+                      <td className="py-3.5 px-5 font-mono font-semibold text-zinc-950 dark:text-white whitespace-nowrap">
+                        {order.orderNumber}
+                      </td>
+                      <td className="py-3.5 px-3">
+                        <p className="font-medium text-zinc-900 dark:text-zinc-100">{order.customerName}</p>
+                        <p className="text-[11px] text-zinc-500">
+                          {order.shippingAddress.city}
+                          {order.shippingAddress.state ? `, ${order.shippingAddress.state}` : ''}
+                          {(order.shippingAddress.pinCode || order.shippingAddress.postalCode)
+                            ? ` · ${order.shippingAddress.pinCode || order.shippingAddress.postalCode}`
+                            : ''}
+                        </p>
+                      </td>
+                      <td className="py-3.5 px-3 font-mono text-zinc-500 whitespace-nowrap">
+                        {formatIndiaDate(order.createdAt)}
+                      </td>
+                      <td className="py-3.5 px-3">
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-md border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-800/70 font-mono text-[11px] font-semibold text-zinc-800 dark:text-zinc-200">
+                          {getPaymentMethodShortLabel(order.paymentMethod)}
+                        </span>
+                      </td>
+                      <td className="py-3.5 px-3">
+                        <select
+                          disabled={updatingId === order.id}
+                          value={normalizedPay}
+                          onChange={(e) =>
+                            handlePaymentStatusChange(order, e.target.value as PaymentStatus)
+                          }
+                          className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-medium cursor-pointer"
+                        >
+                          {PAYMENT_STATUSES.map((ps) => (
+                            <option key={ps} value={ps}>
+                              {ps}
+                            </option>
+                          ))}
+                        </select>
+                      </td>
+                      <td className="py-3.5 px-3">
+                        <select
+                          disabled={updatingId === order.id}
+                          value={normalizedOrdStatus}
+                          onChange={(e) => handleStatusChange(order, e.target.value as OrderStatus)}
+                          className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-medium cursor-pointer"
+                        >
+                          {ORDER_STATUSES.map((st) => (
+                            <option key={st} value={st}>
+                              {st}
+                            </option>
+                          ))}
+                        </select>
+                      </td>
+                      <td className="py-3.5 px-3 text-right font-mono font-semibold tabular-nums text-zinc-950 dark:text-white">
+                        {formatINR(order.total)}
+                      </td>
+                      <td className="py-3.5 px-5 text-right">
+                        <button
+                          onClick={() => openOrderDrawer(order)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 hover:border-zinc-900 dark:hover:border-zinc-300 text-xs cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>Inspect</span>
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -220,7 +273,7 @@ export function AdminOrders({ globalSearch }: AdminOrdersProps) {
                   {selectedOrder.orderNumber}
                 </h2>
                 <p className="text-zinc-500 mt-0.5 truncate">
-                  Placed {new Date(selectedOrder.createdAt).toLocaleString()}
+                  Placed {formatIndiaDateTime(selectedOrder.createdAt)}
                 </p>
               </div>
               <button
@@ -237,7 +290,7 @@ export function AdminOrders({ globalSearch }: AdminOrdersProps) {
                 <div>
                   <label className="block text-zinc-500 mb-1.5">Order Status</label>
                   <select
-                    value={selectedOrder.status}
+                    value={normalizeOrderStatusForTracking(selectedOrder.status)}
                     onChange={(e) =>
                       handleStatusChange(selectedOrder, e.target.value as OrderStatus)
                     }
@@ -253,11 +306,11 @@ export function AdminOrders({ globalSearch }: AdminOrdersProps) {
                 <div>
                   <label className="block text-zinc-500 mb-1.5">Payment Status</label>
                   <select
-                    value={selectedOrder.paymentStatus}
+                    value={normalizePaymentStatus(selectedOrder.paymentStatus)}
                     onChange={(e) =>
                       handlePaymentStatusChange(selectedOrder, e.target.value as PaymentStatus)
                     }
-                    className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 capitalize font-medium"
+                    className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 font-medium"
                   >
                     {PAYMENT_STATUSES.map((ps) => (
                       <option key={ps} value={ps}>
@@ -268,22 +321,34 @@ export function AdminOrders({ globalSearch }: AdminOrdersProps) {
                 </div>
               </div>
 
-              {/* Customer Details */}
+              {/* Customer Details & Indian Address */}
               <div className="p-4 rounded-xl bg-zinc-50 dark:bg-zinc-800/50 border border-zinc-200/70 dark:border-zinc-800 space-y-1.5">
                 <p className="font-semibold text-zinc-900 dark:text-white uppercase tracking-wider text-[11px]">
-                  Customer & Shipping
+                  Customer &amp; India Shipping Address
                 </p>
                 <p className="font-medium text-sm text-zinc-950 dark:text-white">
                   {selectedOrder.customerName}
                 </p>
                 <p className="text-zinc-600 dark:text-zinc-400">{selectedOrder.customerEmail}</p>
                 <p className="font-mono text-zinc-600 dark:text-zinc-400">
-                  {selectedOrder.customerPhone}
+                  {formatIndianMobile(selectedOrder.customerPhone)}
                 </p>
-                <p className="text-zinc-600 dark:text-zinc-400 pt-1">
-                  {selectedOrder.shippingAddress.address}, {selectedOrder.shippingAddress.city},{' '}
-                  {selectedOrder.shippingAddress.state} {selectedOrder.shippingAddress.postalCode}
-                </p>
+                <div className="text-zinc-600 dark:text-zinc-400 pt-1 space-y-0.5">
+                  {formatIndianAddressLines(selectedOrder.shippingAddress).map((line, i) => (
+                    <p key={i}>{line}</p>
+                  ))}
+                </div>
+                <div className="pt-2 border-t border-zinc-200/70 dark:border-zinc-700/70 space-y-0.5">
+                  <p className="text-zinc-600 dark:text-zinc-400">
+                    Payment Method:{' '}
+                    <strong className="text-zinc-900 dark:text-white">
+                      {getPaymentMethodShortLabel(selectedOrder.paymentMethod)} ({getPaymentMethodLabel(selectedOrder.paymentMethod)})
+                    </strong>
+                  </p>
+                  <p className="text-[11px] text-zinc-500">
+                    Mark payment as Paid only after COD payment is collected upon delivery.
+                  </p>
+                </div>
               </div>
 
               {/* Ordered Items */}
@@ -308,7 +373,7 @@ export function AdminOrders({ globalSearch }: AdminOrdersProps) {
                         </p>
                       </div>
                       <span className="font-mono font-semibold tabular-nums">
-                        ${item.price * item.quantity}
+                        {formatINR(item.price * item.quantity)}
                       </span>
                     </div>
                   ))}
@@ -319,44 +384,96 @@ export function AdminOrders({ globalSearch }: AdminOrdersProps) {
               <div className="space-y-2 pt-3 border-t border-zinc-200 dark:border-zinc-800">
                 <div className="flex justify-between text-zinc-500">
                   <span>Subtotal</span>
-                  <span className="font-mono tabular-nums">${selectedOrder.subtotal}</span>
+                  <span className="font-mono tabular-nums">{formatINR(selectedOrder.subtotal)}</span>
                 </div>
                 {selectedOrder.discountAmount > 0 && (
                   <div className="flex justify-between text-emerald-600 dark:text-emerald-400">
                     <span>Discount ({selectedOrder.promoCode})</span>
-                    <span className="font-mono tabular-nums">-${selectedOrder.discountAmount}</span>
+                    <span className="font-mono tabular-nums">
+                      -{formatINR(selectedOrder.discountAmount)}
+                    </span>
                   </div>
                 )}
                 <div className="flex justify-between text-zinc-500">
-                  <span>Shipping</span>
+                  <span>Shipping (India)</span>
                   <span className="font-mono tabular-nums">
-                    {selectedOrder.shippingCost === 0 ? 'Complimentary' : `$${selectedOrder.shippingCost}`}
+                    {selectedOrder.shippingCost === 0
+                      ? 'Free'
+                      : formatINR(selectedOrder.shippingCost)}
                   </span>
                 </div>
                 <div className="flex justify-between text-sm font-semibold text-zinc-950 dark:text-white pt-2 border-t border-zinc-200 dark:border-zinc-800">
-                  <span>Total</span>
-                  <span className="font-mono tabular-nums">${selectedOrder.total}</span>
+                  <span>Total (INR)</span>
+                  <span className="font-mono tabular-nums">{formatINR(selectedOrder.total)}</span>
                 </div>
               </div>
 
-              {/* Notes */}
-              <div className="space-y-2">
-                <label className="block font-medium text-zinc-700 dark:text-zinc-300">
-                  Fulfillment / Delivery Notes
-                </label>
-                <textarea
-                  rows={3}
-                  maxLength={500}
-                  value={adminNotes}
-                  onChange={(e) => setAdminNotes(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-transparent"
-                />
+              {/* India Courier Tracking & Notes */}
+              <div className="space-y-3 pt-3 border-t border-zinc-200 dark:border-zinc-800">
+                <div className="flex items-center gap-1.5 font-semibold text-zinc-900 dark:text-white uppercase tracking-wider text-[11px]">
+                  <Truck className="w-3.5 h-3.5" />
+                  <span>India Courier Tracking &amp; Notes</span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-zinc-500 mb-1">Shipping Provider</label>
+                    <select
+                      value={shippingProvider}
+                      onChange={(e) => setShippingProvider(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900"
+                    >
+                      <option value="">Not assigned</option>
+                      {INDIA_SHIPPING_PROVIDERS.map((p) => (
+                        <option key={p} value={p}>
+                          {p}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-zinc-500 mb-1">AWB / Tracking Number</label>
+                    <input
+                      type="text"
+                      maxLength={80}
+                      value={trackingNumber}
+                      onChange={(e) => setTrackingNumber(e.target.value)}
+                      placeholder="Enter real courier AWB"
+                      className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-transparent font-mono"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-zinc-500 mb-1">Estimated Delivery</label>
+                    <input
+                      type="text"
+                      maxLength={80}
+                      value={estimatedDelivery}
+                      onChange={(e) => setEstimatedDelivery(e.target.value)}
+                      placeholder="e.g. 3–5 business days"
+                      className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-transparent"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block font-medium text-zinc-700 dark:text-zinc-300">
+                    Fulfillment / Delivery Notes
+                  </label>
+                  <textarea
+                    rows={3}
+                    maxLength={500}
+                    value={adminNotes}
+                    onChange={(e) => setAdminNotes(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-transparent"
+                  />
+                </div>
+
                 <button
-                  onClick={handleSaveNotes}
+                  onClick={handleSaveShippingAndNotes}
                   disabled={updatingId === selectedOrder.id}
-                  className="px-4 py-2 rounded-lg bg-zinc-950 dark:bg-white text-white dark:text-zinc-950 font-medium cursor-pointer"
+                  className="px-4 py-2 rounded-lg bg-zinc-950 dark:bg-white text-white dark:text-zinc-950 font-medium cursor-pointer disabled:opacity-50"
                 >
-                  Save Notes
+                  Save Fulfillment Details
                 </button>
               </div>
             </div>

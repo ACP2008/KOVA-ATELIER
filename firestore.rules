@@ -106,7 +106,7 @@ service cloud.firestore {
         && (isTShirtCategory(data.category) || data.status == 'archived')
         && data.description is string && data.description.size() >= 10 && data.description.size() <= 2000
         && data.fabricInfo is string && data.fabricInfo.size() <= 500
-        && data.price is int && data.price >= 1 && data.price <= 100000
+        && data.price is int && data.price >= 1 && data.price <= 500000
         && data.discountPrice is int && data.discountPrice >= 0 && data.discountPrice < data.price
         && data.sku is string && data.sku.size() >= 3 && data.sku.size() <= 40 && data.sku.matches('^[A-Z0-9\\-]+$')
         && data.sizes is list && data.sizes.size() >= 1 && data.sizes.size() <= 10 && data.sizes[0] is string
@@ -148,16 +148,25 @@ service cloud.firestore {
     function isValidShippingAddress(addr) {
       return addr is map
         && addr.keys().hasAll(['address', 'city', 'state', 'postalCode'])
-        && addr.keys().hasOnly(['address', 'city', 'state', 'postalCode'])
-        && addr.address is string && addr.address.size() >= 4 && addr.address.size() <= 200
+        && addr.keys().hasOnly([
+          'address', 'houseNumber', 'streetArea', 'landmark',
+          'city', 'state', 'postalCode', 'pinCode'
+        ])
+        && addr.address is string && addr.address.size() >= 4 && addr.address.size() <= 250
+        && (!('houseNumber' in addr) || (addr.houseNumber is string && addr.houseNumber.size() <= 100))
+        && (!('streetArea' in addr) || (addr.streetArea is string && addr.streetArea.size() <= 160))
+        && (!('landmark' in addr) || (addr.landmark is string && addr.landmark.size() <= 120))
         && addr.city is string && addr.city.size() >= 2 && addr.city.size() <= 80
         && addr.state is string && addr.state.size() >= 2 && addr.state.size() <= 80
-        && addr.postalCode is string && addr.postalCode.size() >= 3 && addr.postalCode.size() <= 20;
+        && addr.postalCode is string && addr.postalCode.size() >= 3 && addr.postalCode.size() <= 20
+        && (!('pinCode' in addr) || (addr.pinCode is string && addr.pinCode.size() <= 10));
     }
 
     function getEffectiveProductPrice(productId) {
       let prod = get(/databases/$(database)/documents/products/$(productId)).data;
-      return prod.discountPrice > 0 ? prod.discountPrice : prod.price;
+      return ('discountPrice' in prod && prod.discountPrice is number && prod.discountPrice > 0 && prod.discountPrice < prod.price)
+        ? prod.discountPrice
+        : prod.price;
     }
 
     function isValidOrderItemShape(item) {
@@ -167,7 +176,7 @@ service cloud.firestore {
         && isValidId(item.productId)
         && item.name is string && item.name.size() >= 1 && item.name.size() <= 120
         && item.sku is string && item.sku.size() >= 1 && item.sku.size() <= 40
-        && item.price is int && item.price >= 1 && item.price <= 100000
+        && item.price is int && item.price >= 1 && item.price <= 500000
         && item.quantity is int && item.quantity >= 1 && item.quantity <= 20
         && item.size is string && item.size.size() >= 1 && item.size.size() <= 20
         && item.color is string && item.color.size() >= 1 && item.color.size() <= 40
@@ -219,14 +228,17 @@ service cloud.firestore {
       );
     }
 
+    function getStoreShippingCost(netAmount) {
+      let s = get(/databases/$(database)/documents/siteSettings/store).data;
+      let threshold = ('freeShippingThreshold' in s && s.freeShippingThreshold is number) ? s.freeShippingThreshold : 999;
+      let stdCost = ('standardShippingCost' in s && s.standardShippingCost is number) ? s.standardShippingCost : 79;
+      return netAmount >= threshold ? 0 : stdCost;
+    }
+
     function isValidShippingCost(netAmount, shippingCost) {
       return exists(/databases/$(database)/documents/siteSettings/store)
-        ? shippingCost == (
-            netAmount >= get(/databases/$(database)/documents/siteSettings/store).data.freeShippingThreshold
-              ? 0
-              : get(/databases/$(database)/documents/siteSettings/store).data.standardShippingCost
-          )
-        : shippingCost == (netAmount >= 250 ? 0 : 18);
+        ? shippingCost == getStoreShippingCost(netAmount)
+        : shippingCost == (netAmount >= 999 ? 0 : 79);
     }
 
     function isValidOrderBase(data) {
@@ -240,7 +252,8 @@ service cloud.firestore {
           'orderNumber', 'userId', 'customerName', 'customerEmail', 'customerPhone',
           'shippingAddress', 'items', 'subtotal', 'promoCode', 'discountAmount',
           'shippingCost', 'total', 'paymentMethod', 'paymentStatus', 'status',
-          'notes', 'createdAt', 'updatedAt'
+          'notes', 'razorpayOrderId', 'razorpayPaymentId', 'shippingProvider',
+          'trackingNumber', 'estimatedDelivery', 'currency', 'createdAt', 'updatedAt'
         ])
         && data.orderNumber is string && data.orderNumber.size() >= 4 && data.orderNumber.size() <= 32 && data.orderNumber.matches('^[A-Z0-9\\-]+$')
         && isValidId(data.userId)
@@ -250,15 +263,21 @@ service cloud.firestore {
         && isValidShippingAddress(data.shippingAddress)
         && data.items is list && data.items.size() >= 1 && data.items.size() <= 7
         && isValidOrderItemShape(data.items[0])
-        && data.subtotal is int && data.subtotal >= 1 && data.subtotal <= 500000
+        && data.subtotal is int && data.subtotal >= 1 && data.subtotal <= 5000000
         && data.promoCode is string && data.promoCode.size() <= 32
         && data.discountAmount is int && data.discountAmount >= 0 && data.discountAmount <= data.subtotal
-        && data.shippingCost is int && data.shippingCost >= 0 && data.shippingCost <= 500
+        && data.shippingCost is int && data.shippingCost >= 0 && data.shippingCost <= 10000
         && data.total is int && data.total == (data.subtotal - data.discountAmount + data.shippingCost)
-        && data.paymentMethod in ['cod', 'bank_transfer']
-        && data.paymentStatus in ['pending', 'verified', 'refunded']
-        && data.status in ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled']
+        && data.paymentMethod in ['COD', 'cod', 'upi', 'credit_card', 'debit_card', 'net_banking', 'bank_transfer']
+        && data.paymentStatus in ['Pending', 'Paid', 'Failed', 'pending', 'verified', 'refunded']
+        && data.status in ['Placed', 'Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled']
         && data.notes is string && data.notes.size() <= 500
+        && (!('razorpayOrderId' in data) || (data.razorpayOrderId is string && data.razorpayOrderId.size() <= 80))
+        && (!('razorpayPaymentId' in data) || (data.razorpayPaymentId is string && data.razorpayPaymentId.size() <= 80))
+        && (!('shippingProvider' in data) || (data.shippingProvider is string && data.shippingProvider.size() <= 80))
+        && (!('trackingNumber' in data) || (data.trackingNumber is string && data.trackingNumber.size() <= 80))
+        && (!('estimatedDelivery' in data) || (data.estimatedDelivery is string && data.estimatedDelivery.size() <= 80))
+        && (!('currency' in data) || data.currency in ['INR'])
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -282,17 +301,22 @@ service cloud.firestore {
           'state', 'postalCode', 'wishlist', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'uid', 'displayName', 'email', 'phone', 'address', 'city',
-          'state', 'postalCode', 'wishlist', 'createdAt', 'updatedAt'
+          'uid', 'displayName', 'email', 'phone', 'address', 'houseNumber',
+          'streetArea', 'landmark', 'city', 'state', 'postalCode', 'pinCode',
+          'wishlist', 'createdAt', 'updatedAt'
         ])
         && data.uid == userId
         && data.displayName is string && data.displayName.size() <= 100
         && isValidEmail(data.email)
         && data.phone is string && data.phone.size() <= 30
-        && data.address is string && data.address.size() <= 200
+        && data.address is string && data.address.size() <= 250
+        && (!('houseNumber' in data) || (data.houseNumber is string && data.houseNumber.size() <= 100))
+        && (!('streetArea' in data) || (data.streetArea is string && data.streetArea.size() <= 160))
+        && (!('landmark' in data) || (data.landmark is string && data.landmark.size() <= 120))
         && data.city is string && data.city.size() <= 80
         && data.state is string && data.state.size() <= 80
         && data.postalCode is string && data.postalCode.size() <= 20
+        && (!('pinCode' in data) || (data.pinCode is string && data.pinCode.size() <= 10))
         && data.wishlist is list && data.wishlist.size() <= 50
         && (data.wishlist.size() == 0 || data.wishlist[0] is string)
         && data.createdAt is timestamp
@@ -321,8 +345,8 @@ service cloud.firestore {
         && data.code == promoCode
         && data.code is string && data.code.size() >= 3 && data.code.size() <= 32 && data.code.matches('^[A-Z0-9\\-_]+$')
         && data.type in ['percentage', 'fixed']
-        && data.value is int && data.value >= 1 && (data.type == 'fixed' || data.value <= 90) && data.value <= 10000
-        && data.minOrderAmount is int && data.minOrderAmount >= 0 && data.minOrderAmount <= 50000
+        && data.value is int && data.value >= 1 && (data.type == 'fixed' || data.value <= 90) && data.value <= 100000
+        && data.minOrderAmount is int && data.minOrderAmount >= 0 && data.minOrderAmount <= 500000
         && data.expiresAt is string && data.expiresAt.size() >= 8 && data.expiresAt.size() <= 40
         && data.active is bool
         && data.usageCount is int && data.usageCount >= 0
@@ -364,8 +388,11 @@ service cloud.firestore {
           'storeName', 'tagline', 'logoText', 'heroTitle', 'heroSubtitle', 'heroCtaText',
           'heroImage', 'promoBannerText', 'promoBannerActive', 'editorialTitle',
           'editorialSubtitle', 'editorialImage', 'contactEmail', 'contactPhone',
-          'whatsappNumber', 'instagramUrl', 'pinterestUrl', 'twitterUrl',
-          'freeShippingThreshold', 'standardShippingCost', 'lowStockThreshold', 'updatedAt'
+          'whatsappNumber', 'businessAddress', 'instagramUrl', 'pinterestUrl', 'twitterUrl',
+          'freeShippingThreshold', 'standardShippingCost', 'shippingProvider',
+          'estimatedDeliveryDays', 'deliveryAvailable', 'serviceabilityMode',
+          'serviceablePinCodes', 'pickupPinCode', 'country', 'currency',
+          'lowStockThreshold', 'updatedAt'
         ])
         && data.storeName is string && data.storeName.size() >= 2 && data.storeName.size() <= 80
         && data.tagline is string && data.tagline.size() <= 160
@@ -384,11 +411,20 @@ service cloud.firestore {
         && isValidEmail(data.contactEmail)
         && data.contactPhone is string && data.contactPhone.size() <= 30
         && data.whatsappNumber is string && data.whatsappNumber.size() <= 30
+        && (!('businessAddress' in data) || (data.businessAddress is string && data.businessAddress.size() <= 300))
         && data.instagramUrl is string && data.instagramUrl.size() <= 200
         && data.pinterestUrl is string && data.pinterestUrl.size() <= 200
         && data.twitterUrl is string && data.twitterUrl.size() <= 200
-        && data.freeShippingThreshold is int && data.freeShippingThreshold >= 0 && data.freeShippingThreshold <= 10000
-        && data.standardShippingCost is int && data.standardShippingCost >= 0 && data.standardShippingCost <= 500
+        && data.freeShippingThreshold is int && data.freeShippingThreshold >= 0 && data.freeShippingThreshold <= 100000
+        && data.standardShippingCost is int && data.standardShippingCost >= 0 && data.standardShippingCost <= 10000
+        && (!('shippingProvider' in data) || (data.shippingProvider is string && data.shippingProvider.size() <= 80))
+        && (!('estimatedDeliveryDays' in data) || (data.estimatedDeliveryDays is string && data.estimatedDeliveryDays.size() <= 60))
+        && (!('deliveryAvailable' in data) || data.deliveryAvailable is bool)
+        && (!('serviceabilityMode' in data) || data.serviceabilityMode in ['all_india', 'pin_list', 'provider_api'])
+        && (!('serviceablePinCodes' in data) || (data.serviceablePinCodes is string && data.serviceablePinCodes.size() <= 2000))
+        && (!('pickupPinCode' in data) || (data.pickupPinCode is string && data.pickupPinCode.size() <= 10))
+        && (!('country' in data) || (data.country is string && data.country.size() <= 40))
+        && (!('currency' in data) || data.currency in ['INR'])
         && (!('lowStockThreshold' in data) || (data.lowStockThreshold is int && data.lowStockThreshold >= 1 && data.lowStockThreshold <= 100))
         && data.updatedAt is timestamp;
     }
@@ -434,24 +470,31 @@ service cloud.firestore {
       allow delete: if isValidId(productId) && isAdmin();
     }
 
-    // 2. Customer Orders (Server-Side Price & Total Validation)
+    // 2. Customer Orders (Server-Side Price & Total Validation, COD Only)
     match /orders/{orderId} {
       allow get: if isValidId(orderId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow create: if isVerifiedUser()
+      allow create: if isSignedIn()
         && isValidId(orderId)
         && isValidOrderBase(incoming())
         && incoming().userId == request.auth.uid
-        && incoming().status == 'Pending'
-        && incoming().paymentStatus == 'pending'
+        && incoming().paymentMethod == 'COD'
+        && incoming().paymentStatus == 'Pending'
+        && incoming().status == 'Placed'
+        && !('razorpayOrderId' in incoming())
+        && !('razorpayPaymentId' in incoming())
+        && incoming().customerPhone.matches('^[+]91 [6-9][0-9]{4} [0-9]{5}$')
+        && incoming().shippingAddress.pinCode is string
+        && incoming().shippingAddress.pinCode.matches('^[1-9][0-9]{5}$')
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && isValidOrderServerPricing(incoming());
-      allow update: if (isAdmin() || isVerifiedUser())
+      allow update: if (isAdmin() || isSignedIn())
         && isValidId(orderId)
         && isValidOrderBase(incoming())
         && incoming().userId == existing().userId
         && incoming().orderNumber == existing().orderNumber
+        && incoming().paymentMethod == existing().paymentMethod
         && incoming().items == existing().items
         && incoming().subtotal == existing().subtotal
         && incoming().discountAmount == existing().discountAmount
@@ -460,13 +503,23 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Tier 1: Admin order & payment status management
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'notes', 'updatedAt'])) ||
-          // Tier 2: Customer cancellation of Pending order only (terminal state lock enforced)
+          // Tier 1: Admin order, COD payment status (Pending / Paid / Failed) & courier tracking management
           (
-            isVerifiedUser() &&
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'paymentStatus', 'notes', 'shippingProvider',
+              'trackingNumber', 'estimatedDelivery', 'updatedAt'
+            ]) &&
+            (
+              incoming().paymentStatus == existing().paymentStatus ||
+              incoming().paymentStatus in ['Pending', 'Paid', 'Failed']
+            )
+          ) ||
+          // Tier 2: Customer cancellation of Placed (or legacy Pending) order only
+          (
+            isSignedIn() &&
             existing().userId == request.auth.uid &&
-            existing().status == 'Pending' &&
+            existing().status in ['Placed', 'Pending'] &&
             incoming().status == 'Cancelled' &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
           )
@@ -478,13 +531,13 @@ service cloud.firestore {
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isAdmin();
-      allow create: if isVerifiedUser()
+      allow create: if isSignedIn()
         && isValidId(userId)
         && isOwner(userId)
         && isValidUserProfile(incoming(), userId)
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update: if (isAdmin() || isVerifiedUser())
+      allow update: if (isAdmin() || isSignedIn())
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
         && incoming().uid == existing().uid
@@ -493,10 +546,11 @@ service cloud.firestore {
         && (
           isAdmin() ||
           (
-            isVerifiedUser() &&
+            isSignedIn() &&
             isOwner(userId) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'displayName', 'phone', 'address', 'city', 'state', 'postalCode', 'wishlist', 'updatedAt'
+              'displayName', 'phone', 'address', 'houseNumber', 'streetArea',
+              'landmark', 'city', 'state', 'postalCode', 'pinCode', 'wishlist', 'updatedAt'
             ])
           )
         );
@@ -564,14 +618,14 @@ service cloud.firestore {
     match /notifications/{notificationId} {
       allow get: if isValidId(notificationId) && isAdmin();
       allow list: if isAdmin();
-      allow create: if (isAdmin() || isVerifiedUser())
+      allow create: if (isAdmin() || isSignedIn())
         && isValidId(notificationId)
         && isValidNotification(incoming())
         && incoming().createdAt == request.time
         && (
           isAdmin() ||
           (
-            isVerifiedUser() &&
+            isSignedIn() &&
             incoming().type == 'new_order' &&
             incoming().read == false &&
             !exists(/databases/$(database)/documents/orders/$(incoming().relatedId)) &&

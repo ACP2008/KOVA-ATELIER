@@ -3,6 +3,7 @@ import { Search, SlidersHorizontal, X } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
 import { MENS_CATEGORIES, MENS_SIZES } from '../../data/seedCatalog';
 import { ShopCollectionFilter } from '../../types';
+import { formatINR } from '../../lib/indiaLocale';
 import { ProductCard } from './ProductCard';
 
 const CATEGORIES = ['All', ...MENS_CATEGORIES];
@@ -34,7 +35,7 @@ export function ShopPage() {
   const [search, setSearch] = useState('');
   const [selectedSize, setSelectedSize] = useState<string>('');
   const [selectedColor, setSelectedColor] = useState<string>('');
-  const [maxPrice, setMaxPrice] = useState<number>(200);
+  const [maxPrice, setMaxPrice] = useState<number>(5000);
   const [sortBy, setSortBy] = useState<SortOption>('featured');
   const [filtersOpen, setFiltersOpen] = useState(false);
 
@@ -113,7 +114,7 @@ export function ShopPage() {
     Boolean(search) ||
     Boolean(selectedSize) ||
     Boolean(selectedColor) ||
-    maxPrice < 200;
+    maxPrice < 5000;
 
   const resetFilters = () => {
     setSelectedCategory('All');
@@ -121,7 +122,7 @@ export function ShopPage() {
     setSearch('');
     setSelectedSize('');
     setSelectedColor('');
-    setMaxPrice(200);
+    setMaxPrice(5000);
     setSortBy('featured');
   };
 
@@ -303,21 +304,21 @@ export function ShopPage() {
                   Max Price
                 </p>
                 <span className="text-xs font-mono tabular-nums font-medium text-zinc-950">
-                  Up to ${maxPrice}
+                  Up to {formatINR(maxPrice)}
                 </span>
               </div>
               <input
                 type="range"
-                min={30}
-                max={200}
-                step={10}
+                min={500}
+                max={5000}
+                step={100}
                 value={maxPrice}
                 onChange={(e) => setMaxPrice(Number(e.target.value))}
                 className="w-full accent-zinc-950 cursor-pointer"
               />
               <div className="flex justify-between text-[11px] font-mono text-zinc-400">
-                <span>$30</span>
-                <span>$200</span>
+                <span>{formatINR(500)}</span>
+                <span>{formatINR(5000)}</span>
               </div>
             </div>
           </div>

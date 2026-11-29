@@ -483,6 +483,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             !rawEditorial ||
             LEGACY_DELETED_IMAGE_FRAGMENTS.some((frag) => rawEditorial.includes(frag));
 
+          const rawPhone = String(d.contactPhone || '');
+          const rawWa = String(d.whatsappNumber || '');
+          const rawBanner = String(d.promoBannerText || '');
+          const isLegacyUsShipping =
+            Number(d.freeShippingThreshold) === 200 && Number(d.standardShippingCost) === 15;
+
           setSiteSettings({
             ...DEFAULT_SITE_SETTINGS,
             ...d,
@@ -502,6 +508,32 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
               : d.editorialSubtitle || DEFAULT_SITE_SETTINGS.editorialSubtitle,
             editorialImage: editorialBroken || isLegacyCopy ? DEFAULT_SITE_SETTINGS.editorialImage : rawEditorial,
             tagline: isLegacyCopy ? DEFAULT_SITE_SETTINGS.tagline : d.tagline || DEFAULT_SITE_SETTINGS.tagline,
+            promoBannerText: rawBanner.includes('$')
+              ? DEFAULT_SITE_SETTINGS.promoBannerText
+              : rawBanner || DEFAULT_SITE_SETTINGS.promoBannerText,
+            contactPhone: rawPhone === '+1 (212) 555-0194' ? '' : rawPhone,
+            whatsappNumber: rawWa === '12125550194' ? '' : rawWa,
+            businessAddress: typeof d.businessAddress === 'string' ? d.businessAddress : '',
+            freeShippingThreshold: isLegacyUsShipping
+              ? DEFAULT_SITE_SETTINGS.freeShippingThreshold
+              : Number(d.freeShippingThreshold ?? DEFAULT_SITE_SETTINGS.freeShippingThreshold),
+            standardShippingCost: isLegacyUsShipping
+              ? DEFAULT_SITE_SETTINGS.standardShippingCost
+              : Number(d.standardShippingCost ?? DEFAULT_SITE_SETTINGS.standardShippingCost),
+            shippingProvider:
+              typeof d.shippingProvider === 'string' && d.shippingProvider
+                ? d.shippingProvider
+                : DEFAULT_SITE_SETTINGS.shippingProvider,
+            estimatedDeliveryDays:
+              typeof d.estimatedDeliveryDays === 'string' && d.estimatedDeliveryDays
+                ? d.estimatedDeliveryDays
+                : DEFAULT_SITE_SETTINGS.estimatedDeliveryDays,
+            deliveryAvailable: d.deliveryAvailable !== false,
+            serviceabilityMode: d.serviceabilityMode || 'all_india',
+            serviceablePinCodes: typeof d.serviceablePinCodes === 'string' ? d.serviceablePinCodes : '',
+            pickupPinCode: typeof d.pickupPinCode === 'string' ? d.pickupPinCode : '',
+            country: 'India',
+            currency: 'INR',
             updatedAt: timestampToIso(d.updatedAt),
           } as SiteSettings);
         }
@@ -546,9 +578,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             email: d.email || user.email || '',
             phone: d.phone || '',
             address: d.address || '',
+            houseNumber: d.houseNumber || '',
+            streetArea: d.streetArea || '',
+            landmark: d.landmark || '',
             city: d.city || '',
             state: d.state || '',
             postalCode: d.postalCode || '',
+            pinCode: d.pinCode || d.postalCode || '',
             wishlist: Array.isArray(d.wishlist) ? d.wishlist : [],
             createdAt: timestampToIso(d.createdAt),
             updatedAt: timestampToIso(d.updatedAt),
@@ -586,9 +622,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             email: String(data.email || ''),
             phone: String(data.phone || ''),
             address: String(data.address || ''),
+            houseNumber: String(data.houseNumber || ''),
+            streetArea: String(data.streetArea || ''),
+            landmark: String(data.landmark || ''),
             city: String(data.city || ''),
             state: String(data.state || ''),
             postalCode: String(data.postalCode || ''),
+            pinCode: String(data.pinCode || data.postalCode || ''),
             wishlist: Array.isArray(data.wishlist) ? data.wishlist : [],
             createdAt: timestampToIso(data.createdAt),
             updatedAt: timestampToIso(data.updatedAt),
@@ -662,6 +702,49 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     () => products.filter((p) => p.status === 'active'),
     [products]
   );
+
+  // Keep localStorage cart synchronized with live Firestore product prices, SKUs, and images
+  useEffect(() => {
+    if (!isCatalogSeeded || firestoreProducts.length === 0) return;
+    const byId = new Map(firestoreProducts.map((p) => [p.id, p]));
+    setCart((prev) => {
+      if (prev.length === 0) return prev;
+      let changed = false;
+      const next = prev.map((item) => {
+        const live = byId.get(item.productId);
+        if (!live) return item;
+        const livePrice =
+          live.discountPrice > 0 && live.discountPrice < live.price ? live.discountPrice : live.price;
+        const liveOriginal = live.price;
+        const liveSku = live.sku || item.sku;
+        const liveImage = live.images[0] || item.image;
+        const variantKey = `${item.size}_${item.color}`;
+        const liveMaxStock =
+          variantKey in live.variantStock ? live.variantStock[variantKey] : live.stockQuantity;
+        if (
+          item.price !== livePrice ||
+          item.originalPrice !== liveOriginal ||
+          item.name !== live.name ||
+          item.sku !== liveSku ||
+          item.image !== liveImage ||
+          item.maxStock !== liveMaxStock
+        ) {
+          changed = true;
+          return {
+            ...item,
+            name: live.name,
+            sku: liveSku,
+            price: livePrice,
+            originalPrice: liveOriginal,
+            image: liveImage,
+            maxStock: liveMaxStock,
+          };
+        }
+        return item;
+      });
+      return changed ? next : prev;
+    });
+  }, [isCatalogSeeded, firestoreProducts]);
 
   const seedCatalogNow = useCallback(async () => {
     if (!isAdmin) return;

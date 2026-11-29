@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Heart, Menu, Search, ShoppingBag, User, X } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
 import { MENS_CATEGORIES } from '../../data/seedCatalog';
+import { formatINR } from '../../lib/indiaLocale';
 import { ResilientImage } from '../ui/ResilientImage';
 
 export function Header() {
@@ -361,9 +362,9 @@ export function Header() {
                           <p className="text-xs text-zinc-500">{p.category}</p>
                           <p className="text-sm font-medium text-zinc-950 truncate">{p.name}</p>
                           <p className="text-xs font-mono tabular-nums text-zinc-700 mt-0.5">
-                            ${effectivePrice}
+                            {formatINR(effectivePrice)}
                             {p.discountPrice > 0 && (
-                              <span className="line-through text-zinc-400 ml-2">${p.price}</span>
+                              <span className="line-through text-zinc-400 ml-2">{formatINR(p.price)}</span>
                             )}
                           </p>
                         </div>

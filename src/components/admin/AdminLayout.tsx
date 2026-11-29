@@ -26,6 +26,7 @@ import {
   markNotificationReadInFirestore,
 } from '../../lib/firestoreService';
 import { DEFAULT_LOW_STOCK_THRESHOLD } from '../../lib/productBadges';
+import { formatIndiaDate } from '../../lib/indiaLocale';
 import { AdminSection } from '../../types';
 import { AdminOverview } from './AdminOverview';
 import { AdminProducts } from './AdminProducts';
@@ -508,7 +509,7 @@ export function AdminLayout({ section }: AdminLayoutProps) {
                             : 'Order Update'}
                       </span>
                       <span className="font-mono">
-                        {new Date(n.createdAt).toLocaleDateString()}
+                        {formatIndiaDate(n.createdAt)}
                       </span>
                     </div>
                     <p

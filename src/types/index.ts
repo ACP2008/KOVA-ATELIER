@@ -78,14 +78,27 @@ export interface OrderItem {
 
 export interface ShippingAddress {
   address: string;
+  houseNumber?: string;
+  streetArea?: string;
+  landmark?: string;
   city: string;
   state: string;
   postalCode: string;
+  pinCode?: string;
 }
 
-export type PaymentMethod = 'cod' | 'bank_transfer';
-export type PaymentStatus = 'pending' | 'verified' | 'refunded';
+// New orders strictly use 'COD'. Legacy values are retained only so historical orders remain readable.
+export type PaymentMethod =
+  | 'COD'
+  | 'cod'
+  | 'upi'
+  | 'credit_card'
+  | 'debit_card'
+  | 'net_banking'
+  | 'bank_transfer';
+export type PaymentStatus = 'Pending' | 'Paid' | 'Failed' | 'pending' | 'verified' | 'refunded';
 export type OrderStatus =
+  | 'Placed'
   | 'Pending'
   | 'Confirmed'
   | 'Processing'
@@ -111,6 +124,10 @@ export interface Order {
   paymentStatus: PaymentStatus;
   status: OrderStatus;
   notes: string;
+  shippingProvider?: string;
+  trackingNumber?: string;
+  estimatedDelivery?: string;
+  currency?: 'INR';
   createdAt: string;
   updatedAt: string;
 }
@@ -121,9 +138,13 @@ export interface UserProfile {
   email: string;
   phone: string;
   address: string;
+  houseNumber?: string;
+  streetArea?: string;
+  landmark?: string;
   city: string;
   state: string;
   postalCode: string;
+  pinCode?: string;
   wishlist: string[];
   createdAt?: string;
   updatedAt?: string;
@@ -158,6 +179,8 @@ export interface InventoryLog {
   createdAt: string;
 }
 
+export type PinServiceabilityMode = 'all_india' | 'pin_list' | 'provider_api';
+
 export interface SiteSettings {
   storeName: string;
   tagline: string;
@@ -174,11 +197,20 @@ export interface SiteSettings {
   contactEmail: string;
   contactPhone: string;
   whatsappNumber: string;
+  businessAddress?: string;
   instagramUrl: string;
   pinterestUrl: string;
   twitterUrl: string;
   freeShippingThreshold: number;
   standardShippingCost: number;
+  shippingProvider?: string;
+  estimatedDeliveryDays?: string;
+  deliveryAvailable?: boolean;
+  serviceabilityMode?: PinServiceabilityMode;
+  serviceablePinCodes?: string;
+  pickupPinCode?: string;
+  country?: string;
+  currency?: 'INR';
   lowStockThreshold?: number;
   updatedAt?: string;
 }

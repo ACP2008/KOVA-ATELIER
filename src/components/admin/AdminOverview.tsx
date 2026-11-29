@@ -16,8 +16,16 @@ import {
 import { ArrowRight, Database } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
 import { DEFAULT_LOW_STOCK_THRESHOLD } from '../../lib/productBadges';
+import {
+  formatINR,
+  formatIndiaDate,
+  formatIndiaShortDay,
+  getIndiaIsoDateKey,
+  normalizeOrderStatusForTracking,
+} from '../../lib/indiaLocale';
 
 const STATUS_COLORS: Record<string, string> = {
+  Placed: '#D97706',
   Pending: '#D97706',
   Confirmed: '#2563EB',
   Processing: '#7C3AED',
@@ -42,7 +50,9 @@ export function AdminOverview() {
   const metrics = useMemo(() => {
     const nonCancelled = adminOrders.filter((o) => o.status !== 'Cancelled');
     const totalRevenue = nonCancelled.reduce((sum, o) => sum + o.total, 0);
-    const pendingOrders = adminOrders.filter((o) => o.status === 'Pending').length;
+    const placedOrders = adminOrders.filter(
+      (o) => o.status === 'Placed' || o.status === 'Pending'
+    ).length;
     const deliveredOrders = adminOrders.filter((o) => o.status === 'Delivered').length;
     const cancelledOrders = adminOrders.filter((o) => o.status === 'Cancelled').length;
     const lowStockProducts = products.filter((p) => p.stockQuantity <= lowStockThreshold).length;
@@ -51,27 +61,27 @@ export function AdminOverview() {
       totalOrders: adminOrders.length,
       totalProducts: products.length,
       totalRevenue,
-      pendingOrders,
+      placedOrders,
       deliveredOrders,
       cancelledOrders,
       lowStockProducts,
     };
   }, [adminOrders, products, lowStockThreshold]);
 
-  // Revenue Trends (Last 7 days combining live orders + clean baseline if empty)
+  // Revenue Trends (Last 7 days in IST combining live orders)
   const revenueTrendData = useMemo(() => {
     const days: { date: string; key: string; revenue: number; orders: number }[] = [];
     for (let i = 6; i >= 0; i--) {
       const d = new Date();
       d.setDate(d.getDate() - i);
-      const key = d.toISOString().slice(0, 10);
-      const label = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+      const key = getIndiaIsoDateKey(d);
+      const label = formatIndiaShortDay(d);
       days.push({ date: label, key, revenue: 0, orders: 0 });
     }
 
     for (const order of adminOrders) {
       if (order.status === 'Cancelled') continue;
-      const key = order.createdAt.slice(0, 10);
+      const key = getIndiaIsoDateKey(order.createdAt);
       const slot = days.find((d) => d.key === key);
       if (slot) {
         slot.revenue += order.total;
@@ -105,11 +115,11 @@ export function AdminOverview() {
 
   // Order Status Breakdown
   const orderStatusData = useMemo(() => {
-    const statuses = ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'];
+    const statuses = ['Placed', 'Confirmed', 'Processing', 'Shipped', 'Delivered', 'Cancelled'];
     return statuses
       .map((s) => ({
         name: s,
-        value: adminOrders.filter((o) => o.status === s).length,
+        value: adminOrders.filter((o) => normalizeOrderStatusForTracking(o.status) === s).length,
       }))
       .filter((d) => d.value > 0);
   }, [adminOrders]);
@@ -151,10 +161,10 @@ export function AdminOverview() {
   const primaryBar = adminDarkMode ? '#FAFAFA' : '#18181B';
 
   const kpis = [
-    { label: 'Total Revenue', value: `$${metrics.totalRevenue.toLocaleString()}`, note: 'Excl. cancelled' },
+    { label: 'Total Revenue', value: formatINR(metrics.totalRevenue), note: 'Excl. cancelled · INR' },
     { label: 'Total Orders', value: String(metrics.totalOrders), note: 'All time' },
     { label: 'Total Products', value: String(metrics.totalProducts), note: 'Active & draft' },
-    { label: 'Pending Orders', value: String(metrics.pendingOrders), note: 'Awaiting review', warn: metrics.pendingOrders > 0 },
+    { label: 'Placed Orders', value: String(metrics.placedOrders), note: 'Awaiting confirmation', warn: metrics.placedOrders > 0 },
     { label: 'Delivered Orders', value: String(metrics.deliveredOrders), note: 'Completed' },
     { label: 'Cancelled Orders', value: String(metrics.cancelledOrders), note: 'Voided' },
     {
@@ -221,10 +231,10 @@ export function AdminOverview() {
                 Revenue Trends (Last 7 Days)
               </h2>
               <p className="text-xs text-zinc-500 mt-0.5">
-                Daily verified & pending gross merchandise value
+                Daily COD gross merchandise value (excl. cancelled)
               </p>
             </div>
-            <span className="text-xs font-mono tabular-nums text-zinc-500 shrink-0">USD</span>
+            <span className="text-xs font-mono tabular-nums text-zinc-500 shrink-0">INR (₹)</span>
           </div>
           <div className="h-56 sm:h-64 w-full">
             <ResponsiveContainer width="100%" height="100%">
@@ -237,8 +247,9 @@ export function AdminOverview() {
                 </defs>
                 <CartesianGrid strokeDasharray="3 3" stroke={gridStroke} vertical={false} />
                 <XAxis dataKey="date" stroke={axisStroke} fontSize={10} interval="preserveStartEnd" tickLine={false} axisLine={false} />
-                <YAxis width={42} stroke={axisStroke} fontSize={10} tickLine={false} axisLine={false} tickFormatter={(v) => `$${v}`} />
+                <YAxis width={58} stroke={axisStroke} fontSize={10} tickLine={false} axisLine={false} tickFormatter={(v) => formatINR(Number(v))} />
                 <Tooltip
+                  formatter={(val: unknown) => [formatINR(Number(val)), 'Revenue']}
                   contentStyle={{
                     backgroundColor: adminDarkMode ? '#18181B' : '#FFFFFF',
                     borderColor: adminDarkMode ? '#27272A' : '#E4E4E7',
@@ -337,8 +348,12 @@ export function AdminOverview() {
                   axisLine={false}
                   tickFormatter={(v: string) => v.replace(' T-Shirts', '')}
                 />
-                <YAxis width={46} stroke={axisStroke} fontSize={10} tickLine={false} axisLine={false} tickFormatter={(v) => `$${v}`} />
+                <YAxis width={62} stroke={axisStroke} fontSize={10} tickLine={false} axisLine={false} tickFormatter={(v) => formatINR(Number(v))} />
                 <Tooltip
+                  formatter={(val: unknown) => [
+                    formatINR(Number(val)),
+                    adminOrders.length > 0 ? 'Revenue' : 'Inventory Value',
+                  ]}
                   contentStyle={{
                     backgroundColor: adminDarkMode ? '#18181B' : '#FFFFFF',
                     borderColor: adminDarkMode ? '#27272A' : '#E4E4E7',
@@ -348,7 +363,7 @@ export function AdminOverview() {
                 />
                 <Bar
                   dataKey={adminOrders.length > 0 ? 'revenue' : 'catalogValue'}
-                  name={adminOrders.length > 0 ? 'Revenue ($)' : 'Inventory Value ($)'}
+                  name={adminOrders.length > 0 ? 'Revenue (₹)' : 'Inventory Value (₹)'}
                   fill={primaryBar}
                   radius={[6, 6, 0, 0]}
                 />
@@ -387,7 +402,7 @@ export function AdminOverview() {
                 </div>
                 <div className="text-right font-mono tabular-nums shrink-0">
                   <p className="text-xs font-semibold text-zinc-950 dark:text-white">
-                    ${item.revenue.toLocaleString()}
+                    {formatINR(item.revenue)}
                   </p>
                   <p className="text-[11px] text-zinc-500">{item.units} sold</p>
                 </div>
@@ -438,11 +453,13 @@ export function AdminOverview() {
                     </td>
                     <td className="py-3 px-3 text-zinc-700 dark:text-zinc-300">{o.customerName}</td>
                     <td className="py-3 px-3 font-mono text-zinc-500">
-                      {new Date(o.createdAt).toLocaleDateString()}
+                      {formatIndiaDate(o.createdAt)}
                     </td>
-                    <td className="py-3 px-3 font-medium">{o.status}</td>
+                    <td className="py-3 px-3 font-medium">
+                      {normalizeOrderStatusForTracking(o.status)}
+                    </td>
                     <td className="py-3 pl-3 text-right font-mono font-semibold tabular-nums">
-                      ${o.total}
+                      {formatINR(o.total)}
                     </td>
                   </tr>
                 ))}

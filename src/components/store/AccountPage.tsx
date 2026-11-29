@@ -1,11 +1,24 @@
 import React, { useEffect, useState } from 'react';
-import { Check, LogOut, Package, Search, Shield, User } from 'lucide-react';
+import { Banknote, Check, LogOut, Package, Search, Shield, Truck, User } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
 import { cancelOrderByCustomer, updateUserProfileFields } from '../../lib/firestoreService';
+import {
+  formatINR,
+  formatIndiaDate,
+  formatIndianAddressLines,
+  formatIndianMobile,
+  getPaymentMethodLabel,
+  INDIA_STATES_AND_UTS,
+  isValidIndianMobile,
+  isValidIndianPinCode,
+  normalizeIndianMobile,
+  normalizeOrderStatusForTracking,
+  normalizePaymentStatus,
+} from '../../lib/indiaLocale';
 import { Order, OrderStatus } from '../../types';
 import { ResilientImage } from '../ui/ResilientImage';
 
-const TRACK_STEPS: OrderStatus[] = ['Pending', 'Confirmed', 'Processing', 'Shipped', 'Delivered'];
+const TRACK_STEPS: OrderStatus[] = ['Placed', 'Confirmed', 'Processing', 'Shipped', 'Delivered'];
 
 export function AccountPage() {
   const {
@@ -27,13 +40,15 @@ export function AccountPage() {
     route.name === 'account' && route.orderNumber ? route.orderNumber : ''
   );
 
-  // Profile form state
+  // Indian Profile & Address form state
   const [displayName, setDisplayName] = useState('');
-  const [phone, setPhone] = useState('');
-  const [address, setAddress] = useState('');
+  const [mobile, setMobile] = useState('');
+  const [houseNumber, setHouseNumber] = useState('');
+  const [streetArea, setStreetArea] = useState('');
+  const [landmark, setLandmark] = useState('');
   const [city, setCity] = useState('');
   const [stateRegion, setStateRegion] = useState('');
-  const [postalCode, setPostalCode] = useState('');
+  const [pinCode, setPinCode] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
 
   useEffect(() => {
@@ -46,11 +61,17 @@ export function AccountPage() {
   useEffect(() => {
     if (userProfile) {
       setDisplayName(userProfile.displayName || '');
-      setPhone(userProfile.phone || '');
-      setAddress(userProfile.address || '');
+      setMobile(normalizeIndianMobile(userProfile.phone || ''));
+      setHouseNumber(userProfile.houseNumber || '');
+      setStreetArea(userProfile.streetArea || userProfile.address || '');
+      setLandmark(userProfile.landmark || '');
       setCity(userProfile.city || '');
-      setStateRegion(userProfile.state || '');
-      setPostalCode(userProfile.postalCode || '');
+      setStateRegion(
+        userProfile.state && INDIA_STATES_AND_UTS.includes(userProfile.state)
+          ? userProfile.state
+          : ''
+      );
+      setPinCode((userProfile.pinCode || userProfile.postalCode || '').replace(/\D/g, '').slice(0, 6));
     }
   }, [userProfile]);
 
@@ -63,17 +84,49 @@ export function AccountPage() {
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user) return;
+
+    if (mobile.trim() && !isValidIndianMobile(mobile)) {
+      addToast(
+        'error',
+        'Invalid Indian Mobile Number',
+        'Enter a valid 10-digit Indian mobile number starting with 6–9.'
+      );
+      return;
+    }
+
+    if (pinCode.trim() && !isValidIndianPinCode(pinCode)) {
+      addToast(
+        'error',
+        'Invalid PIN Code',
+        'Enter a valid 6-digit Indian PIN code (starting with 1–9).'
+      );
+      return;
+    }
+
+    const formattedPhone = mobile.trim() ? formatIndianMobile(mobile) : '';
+    const combinedAddress = [
+      houseNumber.trim(),
+      streetArea.trim(),
+      landmark.trim() ? `Near ${landmark.trim()}` : '',
+    ]
+      .filter(Boolean)
+      .join(', ');
+
     setSavingProfile(true);
     try {
       await updateUserProfileFields(user.uid, {
-        displayName,
-        phone,
-        address,
-        city,
+        displayName: displayName.trim(),
+        phone: formattedPhone,
+        address: combinedAddress,
+        houseNumber: houseNumber.trim(),
+        streetArea: streetArea.trim(),
+        landmark: landmark.trim(),
+        city: city.trim(),
         state: stateRegion,
-        postalCode,
+        postalCode: pinCode.trim(),
+        pinCode: pinCode.trim(),
       });
-      addToast('success', 'Profile Saved', 'Your delivery details have been updated.');
+      addToast('success', 'Profile Saved', 'Your Indian delivery details have been updated.');
     } catch {
       addToast('error', 'Save Failed', 'Unable to update profile details.');
     } finally {
@@ -84,7 +137,7 @@ export function AccountPage() {
   const handleCancelOrder = (order: Order) => {
     requestConfirm({
       title: `Cancel Order ${order.orderNumber}?`,
-      message: 'This will permanently cancel your pending order. You cannot undo this action.',
+      message: 'This will permanently cancel your placed order. You cannot undo this action.',
       confirmLabel: 'Cancel Order',
       destructive: true,
       onConfirm: async () => {
@@ -92,7 +145,7 @@ export function AccountPage() {
           await cancelOrderByCustomer(order.id);
           addToast('info', 'Order Cancelled', `${order.orderNumber} has been cancelled.`);
         } catch {
-          addToast('error', 'Cancellation Failed', 'Only pending orders can be cancelled.');
+          addToast('error', 'Cancellation Failed', 'Only newly placed orders can be cancelled.');
         }
       },
     });
@@ -108,7 +161,7 @@ export function AccountPage() {
           <div className="space-y-1.5">
             <h1 className="font-display text-3xl font-medium text-zinc-950">Client Account</h1>
             <p className="text-sm text-zinc-600 leading-relaxed">
-              Sign in with your Google account to view your order history, track deliveries in real time, and manage saved shipping addresses.
+              Sign in with your Google account to view your order history, track deliveries across India in real time, and manage saved shipping addresses.
             </p>
           </div>
           <button
@@ -128,7 +181,9 @@ export function AccountPage() {
         {/* Account Header */}
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 sm:gap-6 pb-6 sm:pb-8 border-b border-zinc-200/80">
           <div className="min-w-0">
-            <p className="text-[11px] sm:text-xs tracking-[0.18em] uppercase text-zinc-500">Client Portal</p>
+            <p className="text-[11px] sm:text-xs tracking-[0.18em] uppercase text-zinc-500">
+              Client Portal · India
+            </p>
             <h1 className="font-display text-2xl sm:text-4xl font-medium text-zinc-950 mt-1 break-words">
               {userProfile?.displayName || user.displayName || 'Welcome'}
             </h1>
@@ -207,17 +262,35 @@ export function AccountPage() {
                         {order.orderNumber}
                       </span>
                       <span>·</span>
-                      <span>{new Date(order.createdAt).toLocaleDateString()}</span>
+                      <span>{formatIndiaDate(order.createdAt)}</span>
                       <span>·</span>
                       <span className="font-medium text-zinc-900">{order.status}</span>
                       <span>·</span>
-                      <span className="capitalize">
-                        Payment: {order.paymentStatus} ({order.paymentMethod === 'cod' ? 'COD' : 'Bank Transfer'})
+                      <span>
+                        Payment Method:{' '}
+                        <strong className="font-medium text-zinc-900">
+                          {getPaymentMethodLabel(order.paymentMethod)}
+                        </strong>
+                      </span>
+                      <span>·</span>
+                      <span>
+                        Payment Status:{' '}
+                        <strong
+                          className={`font-medium ${
+                            normalizePaymentStatus(order.paymentStatus) === 'Paid'
+                              ? 'text-emerald-700'
+                              : normalizePaymentStatus(order.paymentStatus) === 'Failed'
+                                ? 'text-red-600'
+                                : 'text-amber-700'
+                          }`}
+                        >
+                          {normalizePaymentStatus(order.paymentStatus)}
+                        </strong>
                       </span>
                     </div>
                     <div className="flex items-center gap-3">
                       <span className="font-mono font-semibold text-base text-zinc-950 tabular-nums">
-                        ${order.total}
+                        {formatINR(order.total)}
                       </span>
                       <button
                         onClick={() => {
@@ -228,7 +301,7 @@ export function AccountPage() {
                       >
                         Track
                       </button>
-                      {order.status === 'Pending' && (
+                      {(order.status === 'Placed' || order.status === 'Pending') && (
                         <button
                           onClick={() => handleCancelOrder(order)}
                           className="text-xs font-medium text-red-600 hover:text-red-700 cursor-pointer"
@@ -238,6 +311,29 @@ export function AccountPage() {
                       )}
                     </div>
                   </div>
+
+                  {order.status !== 'Cancelled' &&
+                    normalizePaymentStatus(order.paymentStatus) !== 'Paid' && (
+                      <div className="flex items-center gap-2 text-[11px] text-zinc-700 bg-amber-50/70 border border-amber-200/80 px-3.5 py-2 rounded-lg">
+                        <Banknote className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                        <span>Payment will be collected at the time of delivery.</span>
+                      </div>
+                    )}
+
+                  {(order.shippingProvider || order.trackingNumber) && (
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-zinc-600 bg-zinc-50 px-3.5 py-2 rounded-lg border border-zinc-200/70">
+                      {order.shippingProvider && (
+                        <span>
+                          Courier: <strong className="text-zinc-900">{order.shippingProvider}</strong>
+                        </span>
+                      )}
+                      {order.trackingNumber && (
+                        <span className="font-mono">
+                          AWB / Tracking: <strong className="text-zinc-900">{order.trackingNumber}</strong>
+                        </span>
+                      )}
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                     {order.items.map((item, idx) => (
@@ -253,7 +349,7 @@ export function AccountPage() {
                             {item.size} · {item.color} · Qty {item.quantity}
                           </p>
                           <p className="text-xs font-mono text-zinc-700 tabular-nums">
-                            ${item.price * item.quantity}
+                            {formatINR(item.price * item.quantity)}
                           </p>
                         </div>
                       </div>
@@ -291,7 +387,9 @@ export function AccountPage() {
               <div className="space-y-8">
                 <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-zinc-200/80">
                   <div>
-                    <p className="text-xs text-zinc-500">Tracking Order</p>
+                    <p className="text-xs text-zinc-500">
+                      Tracking Order · Placed {formatIndiaDate(trackedOrder.createdAt)}
+                    </p>
                     <h2 className="font-mono text-xl font-semibold text-zinc-950">
                       {trackedOrder.orderNumber}
                     </h2>
@@ -309,7 +407,8 @@ export function AccountPage() {
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-5 gap-4">
                     {TRACK_STEPS.map((step, idx) => {
-                      const currentIdx = TRACK_STEPS.indexOf(trackedOrder.status);
+                      const normalizedStep = normalizeOrderStatusForTracking(trackedOrder.status);
+                      const currentIdx = TRACK_STEPS.indexOf(normalizedStep);
                       const completed = idx <= currentIdx;
                       return (
                         <div key={step} className="flex sm:flex-col items-center gap-3 sm:text-center">
@@ -337,39 +436,116 @@ export function AccountPage() {
                   </div>
                 )}
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 pt-4 border-t border-zinc-100 text-xs text-zinc-600">
-                  <div>
-                    <p className="font-semibold uppercase tracking-wider text-zinc-900 mb-1.5">
-                      Shipping Destination
-                    </p>
-                    <p>{trackedOrder.customerName}</p>
-                    <p>{trackedOrder.shippingAddress.address}</p>
-                    <p>
-                      {trackedOrder.shippingAddress.city}, {trackedOrder.shippingAddress.state}{' '}
-                      {trackedOrder.shippingAddress.postalCode}
-                    </p>
-                    <p className="font-mono mt-1">{trackedOrder.customerPhone}</p>
+                {trackedOrder.status !== 'Cancelled' && (
+                  <div className="p-4 rounded-xl bg-amber-50/70 border border-amber-200/80 flex items-center gap-3 text-xs text-amber-950">
+                    <Banknote className="w-4 h-4 text-amber-700 shrink-0" />
+                    <span>
+                      {normalizePaymentStatus(trackedOrder.paymentStatus) === 'Paid'
+                        ? 'Cash on Delivery payment has been collected and marked Paid.'
+                        : 'Payment will be collected at the time of delivery.'}
+                    </span>
                   </div>
-                  <div>
+                )}
+
+                {(trackedOrder.shippingProvider ||
+                  trackedOrder.trackingNumber ||
+                  trackedOrder.estimatedDelivery) && (
+                  <div className="p-4 rounded-xl bg-zinc-50 border border-zinc-200/80 flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-zinc-700">
+                    <div className="flex items-center gap-2 font-semibold text-zinc-900">
+                      <Truck className="w-4 h-4" />
+                      <span>Delivery &amp; Courier Details</span>
+                    </div>
+                    {trackedOrder.shippingProvider && (
+                      <span>
+                        Provider: <strong className="text-zinc-950">{trackedOrder.shippingProvider}</strong>
+                      </span>
+                    )}
+                    {trackedOrder.trackingNumber && (
+                      <span className="font-mono">
+                        Tracking / AWB: <strong className="text-zinc-950">{trackedOrder.trackingNumber}</strong>
+                      </span>
+                    )}
+                    {trackedOrder.estimatedDelivery && (
+                      <span>
+                        Estimated Delivery: <strong className="text-zinc-950">{trackedOrder.estimatedDelivery}</strong>
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {/* Products Ordered */}
+                <div className="space-y-3 pt-4 border-t border-zinc-100">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-zinc-900">
+                    Products Ordered ({trackedOrder.items.length})
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {trackedOrder.items.map((item, idx) => (
+                      <div
+                        key={`${item.productId}-${idx}`}
+                        className="flex items-center gap-3 p-3 rounded-xl bg-zinc-50/80 border border-zinc-200/70"
+                      >
+                        <ResilientImage
+                          src={item.image}
+                          alt={item.name}
+                          className="w-12 h-16 object-cover rounded-lg bg-zinc-100 shrink-0"
+                        />
+                        <div className="flex-1 min-w-0">
+                          <p className="text-xs font-medium text-zinc-950 truncate">{item.name}</p>
+                          <p className="text-[11px] text-zinc-500">
+                            {item.size} · {item.color} · Qty {item.quantity}
+                          </p>
+                          <p className="text-xs font-mono font-medium text-zinc-900 tabular-nums mt-0.5">
+                            {formatINR(item.price * item.quantity)}
+                          </p>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 pt-4 border-t border-zinc-100 text-xs text-zinc-600">
+                  <div className="space-y-0.5">
                     <p className="font-semibold uppercase tracking-wider text-zinc-900 mb-1.5">
-                      Order Totals
+                      Delivery Information
+                    </p>
+                    <p className="font-medium text-zinc-900">{trackedOrder.customerName}</p>
+                    {formatIndianAddressLines(trackedOrder.shippingAddress).map((line, i) => (
+                      <p key={i}>{line}</p>
+                    ))}
+                    <p className="font-mono pt-1">{formatIndianMobile(trackedOrder.customerPhone)}</p>
+                  </div>
+                  <div className="space-y-1">
+                    <p className="font-semibold uppercase tracking-wider text-zinc-900 mb-1.5">
+                      Payment &amp; Order Summary (INR)
                     </p>
                     <p>
-                      Subtotal: <span className="font-mono tabular-nums">${trackedOrder.subtotal}</span>
+                      Payment Method:{' '}
+                      <span className="font-medium text-zinc-900">
+                        {getPaymentMethodLabel(trackedOrder.paymentMethod)}
+                      </span>
+                    </p>
+                    <p>
+                      Payment Status:{' '}
+                      <span className="font-medium text-zinc-900">
+                        {normalizePaymentStatus(trackedOrder.paymentStatus)}
+                      </span>
+                    </p>
+                    <p>
+                      Subtotal: <span className="font-mono tabular-nums">{formatINR(trackedOrder.subtotal)}</span>
                     </p>
                     {trackedOrder.discountAmount > 0 && (
                       <p className="text-emerald-700">
-                        Discount ({trackedOrder.promoCode}): -${trackedOrder.discountAmount}
+                        Discount ({trackedOrder.promoCode}): -{formatINR(trackedOrder.discountAmount)}
                       </p>
                     )}
                     <p>
                       Shipping:{' '}
                       <span className="font-mono tabular-nums">
-                        {trackedOrder.shippingCost === 0 ? 'Complimentary' : `$${trackedOrder.shippingCost}`}
+                        {trackedOrder.shippingCost === 0 ? 'Free' : formatINR(trackedOrder.shippingCost)}
                       </span>
                     </p>
-                    <p className="font-semibold text-zinc-950 mt-1">
-                      Total: <span className="font-mono tabular-nums">${trackedOrder.total}</span>
+                    <p className="font-semibold text-zinc-950 pt-1">
+                      Total Amount: <span className="font-mono tabular-nums">{formatINR(trackedOrder.total)}</span>
                     </p>
                   </div>
                 </div>
@@ -378,15 +554,20 @@ export function AccountPage() {
           </div>
         )}
 
-        {/* Tab 3: Profile & Saved Address */}
+        {/* Tab 3: Profile & Saved Indian Address */}
         {activeTab === 'profile' && (
           <form
             onSubmit={handleSaveProfile}
             className="bg-white border border-zinc-200/80 rounded-2xl p-4 sm:p-8 max-w-2xl space-y-5"
           >
-            <h2 className="font-display text-xl sm:text-2xl font-medium text-zinc-950">
-              Saved Profile & Delivery Details
-            </h2>
+            <div>
+              <h2 className="font-display text-xl sm:text-2xl font-medium text-zinc-950">
+                Saved Profile &amp; India Delivery Details
+              </h2>
+              <p className="text-xs text-zinc-500 mt-1">
+                Pre-fills your Indian address and mobile number at checkout.
+              </p>
+            </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="sm:col-span-2">
                 <label className="block text-xs font-medium text-zinc-700 mb-1.5">Full Name</label>
@@ -395,26 +576,65 @@ export function AccountPage() {
                   maxLength={100}
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
+                  placeholder="Aarav Sharma"
                   className="w-full px-3.5 py-2.5 text-base sm:text-sm border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
                 />
               </div>
               <div className="sm:col-span-2">
-                <label className="block text-xs font-medium text-zinc-700 mb-1.5">Phone Number</label>
-                <input
-                  type="tel"
-                  maxLength={30}
-                  value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-base sm:text-sm border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
-                />
+                <label className="block text-xs font-medium text-zinc-700 mb-1.5">
+                  Mobile Number (India +91)
+                </label>
+                <div className="flex items-stretch">
+                  <span className="inline-flex items-center px-3 text-xs font-mono font-medium bg-zinc-100 border border-r-0 border-zinc-300 rounded-l-lg text-zinc-700 select-none">
+                    +91
+                  </span>
+                  <input
+                    type="tel"
+                    inputMode="numeric"
+                    maxLength={10}
+                    value={mobile}
+                    onChange={(e) => setMobile(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                    placeholder="9876543210"
+                    className="w-full min-w-0 px-3.5 py-2.5 text-base sm:text-sm font-mono border border-zinc-300 rounded-r-lg focus:outline-none focus:border-zinc-950 placeholder:font-sans"
+                  />
+                </div>
               </div>
-              <div className="sm:col-span-2">
-                <label className="block text-xs font-medium text-zinc-700 mb-1.5">Street Address</label>
+              <div>
+                <label className="block text-xs font-medium text-zinc-700 mb-1.5">
+                  House / Flat Number
+                </label>
                 <input
                   type="text"
-                  maxLength={200}
-                  value={address}
-                  onChange={(e) => setAddress(e.target.value)}
+                  maxLength={100}
+                  value={houseNumber}
+                  onChange={(e) => setHouseNumber(e.target.value)}
+                  placeholder="Flat 402, Sea Breeze"
+                  className="w-full px-3.5 py-2.5 text-base sm:text-sm border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-zinc-700 mb-1.5">
+                  Street / Area
+                </label>
+                <input
+                  type="text"
+                  maxLength={160}
+                  value={streetArea}
+                  onChange={(e) => setStreetArea(e.target.value)}
+                  placeholder="14th Road, Bandra West"
+                  className="w-full px-3.5 py-2.5 text-base sm:text-sm border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-zinc-700 mb-1.5">
+                  Landmark (Optional)
+                </label>
+                <input
+                  type="text"
+                  maxLength={120}
+                  value={landmark}
+                  onChange={(e) => setLandmark(e.target.value)}
+                  placeholder="Near Pali Hill Circle"
                   className="w-full px-3.5 py-2.5 text-base sm:text-sm border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
                 />
               </div>
@@ -425,27 +645,39 @@ export function AccountPage() {
                   maxLength={80}
                   value={city}
                   onChange={(e) => setCity(e.target.value)}
+                  placeholder="Mumbai"
                   className="w-full px-3.5 py-2.5 text-base sm:text-sm border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-zinc-700 mb-1.5">State</label>
-                <input
-                  type="text"
-                  maxLength={80}
+                <label className="block text-xs font-medium text-zinc-700 mb-1.5">
+                  State / Union Territory
+                </label>
+                <select
                   value={stateRegion}
                   onChange={(e) => setStateRegion(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-base sm:text-sm border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
-                />
+                  className="w-full px-3.5 py-2.5 text-base sm:text-sm bg-white border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
+                >
+                  <option value="">Select Indian State / UT</option>
+                  {INDIA_STATES_AND_UTS.map((st) => (
+                    <option key={st} value={st}>
+                      {st}
+                    </option>
+                  ))}
+                </select>
               </div>
               <div>
-                <label className="block text-xs font-medium text-zinc-700 mb-1.5">Postal Code</label>
+                <label className="block text-xs font-medium text-zinc-700 mb-1.5">
+                  PIN Code (6 Digits)
+                </label>
                 <input
                   type="text"
-                  maxLength={20}
-                  value={postalCode}
-                  onChange={(e) => setPostalCode(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-base sm:text-sm border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={pinCode}
+                  onChange={(e) => setPinCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="400050"
+                  className="w-full px-3.5 py-2.5 text-base sm:text-sm font-mono border border-zinc-300 rounded-lg focus:outline-none focus:border-zinc-950 placeholder:font-sans"
                 />
               </div>
             </div>

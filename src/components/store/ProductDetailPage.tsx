@@ -1,7 +1,26 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, Check, Heart, Minus, Plus, Ruler, ShieldCheck, Truck, X } from 'lucide-react';
+import {
+  ArrowLeft,
+  Check,
+  Heart,
+  Loader2,
+  MapPin,
+  Minus,
+  Plus,
+  Ruler,
+  ShieldCheck,
+  Truck,
+  X,
+} from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
 import { getBadgeStyleClasses, resolveProductBadges } from '../../lib/productBadges';
+import {
+  evaluateStorePinCodePolicy,
+  formatINR,
+  getEstimatedDeliveryRange,
+  isValidIndianPinCode,
+  PinCodeCheckResult,
+} from '../../lib/indiaLocale';
 import { ResilientImage } from '../ui/ResilientImage';
 import { ProductCard } from './ProductCard';
 
@@ -10,11 +29,11 @@ interface ProductDetailPageProps {
 }
 
 const SIZE_GUIDE_ROWS = [
-  { size: 'S', chest: '92–96 cm', waist: '76–81 cm', shoulder: '44–46 cm', us: '36 / 46' },
-  { size: 'M', chest: '97–102 cm', waist: '82–87 cm', shoulder: '46–48 cm', us: '38 / 48' },
-  { size: 'L', chest: '103–108 cm', waist: '88–93 cm', shoulder: '48–50 cm', us: '40 / 50' },
-  { size: 'XL', chest: '109–114 cm', waist: '94–99 cm', shoulder: '50–52 cm', us: '42 / 52' },
-  { size: 'XXL', chest: '115–121 cm', waist: '100–106 cm', shoulder: '52–54 cm', us: '44 / 54' },
+  { size: 'S', chest: '92–96 cm', waist: '76–81 cm', shoulder: '44–46 cm', indiaIn: '36–38 in' },
+  { size: 'M', chest: '97–102 cm', waist: '82–87 cm', shoulder: '46–48 cm', indiaIn: '38–40 in' },
+  { size: 'L', chest: '103–108 cm', waist: '88–93 cm', shoulder: '48–50 cm', indiaIn: '40–42 in' },
+  { size: 'XL', chest: '109–114 cm', waist: '94–99 cm', shoulder: '50–52 cm', indiaIn: '42–44 in' },
+  { size: 'XXL', chest: '115–121 cm', waist: '100–106 cm', shoulder: '52–54 cm', indiaIn: '44–46 in' },
 ];
 
 export function ProductDetailPage({ productId }: ProductDetailPageProps) {
@@ -38,6 +57,55 @@ export function ProductDetailPage({ productId }: ProductDetailPageProps) {
   const [selectedColor, setSelectedColor] = useState('');
   const [quantity, setQuantity] = useState(1);
   const [sizeGuideOpen, setSizeGuideOpen] = useState(false);
+  const [pinInput, setPinInput] = useState('');
+  const [checkingPin, setCheckingPin] = useState(false);
+  const [pinResult, setPinResult] = useState<PinCodeCheckResult | null>(null);
+
+  const handleCheckPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = pinInput.replace(/\D/g, '').slice(0, 6);
+    setPinInput(cleaned);
+    if (!isValidIndianPinCode(cleaned)) {
+      setPinResult({
+        checked: true,
+        serviceable: false,
+        pinCode: cleaned,
+        source: 'store_policy',
+        message: 'Enter a valid 6-digit Indian PIN code (starting with 1–9).',
+      });
+      return;
+    }
+
+    setCheckingPin(true);
+    try {
+      const res = await fetch('/api/shipping/check-pincode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pinCode: cleaned, cod: true }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.providerConfigured) {
+          setPinResult({
+            checked: true,
+            serviceable: Boolean(data.serviceable),
+            pinCode: cleaned,
+            source: 'provider_api',
+            providerName: data.courierName || data.providerName || siteSettings.shippingProvider,
+            estimatedDays: data.estimatedDays || siteSettings.estimatedDeliveryDays,
+            codAvailable: data.codAvailable,
+            message: data.message,
+          });
+          return;
+        }
+      }
+      setPinResult(evaluateStorePinCodePolicy(cleaned, siteSettings));
+    } catch {
+      setPinResult(evaluateStorePinCodePolicy(cleaned, siteSettings));
+    } finally {
+      setCheckingPin(false);
+    }
+  };
 
   useEffect(() => {
     if (product) {
@@ -180,16 +248,17 @@ export function ProductDetailPage({ productId }: ProductDetailPageProps) {
               </h1>
 
               <div className="flex items-baseline gap-3 pt-1 font-mono tabular-nums">
-                <span className="text-2xl font-medium text-zinc-950">${effectivePrice}</span>
+                <span className="text-2xl font-medium text-zinc-950">{formatINR(effectivePrice)}</span>
                 {product.discountPrice > 0 && (
                   <>
-                    <span className="text-base text-zinc-400 line-through">${product.price}</span>
+                    <span className="text-base text-zinc-400 line-through">{formatINR(product.price)}</span>
                     <span className="text-xs text-emerald-700 font-sans font-medium">
-                      Save ${product.price - product.discountPrice}
+                      Save {formatINR(product.price - product.discountPrice)}
                     </span>
                   </>
                 )}
               </div>
+              <p className="text-[11px] text-zinc-500">Inclusive of all taxes · INR</p>
             </div>
 
             {/* Color Selection */}
@@ -308,7 +377,7 @@ export function ProductDetailPage({ productId }: ProductDetailPageProps) {
                   onClick={() => handleAdd(false)}
                   className="order-3 sm:order-2 basis-full sm:basis-auto sm:flex-1 h-12 px-5 sm:px-6 bg-zinc-950 text-white text-sm font-medium rounded-lg hover:bg-zinc-800 transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap"
                 >
-                  {isVariantAvailable ? `Add to Bag — $${effectivePrice * quantity}` : 'Sold Out'}
+                  {isVariantAvailable ? `Add to Bag — ${formatINR(effectivePrice * quantity)}` : 'Sold Out'}
                 </button>
 
                 <button
@@ -347,16 +416,70 @@ export function ProductDetailPage({ productId }: ProductDetailPageProps) {
                 <p className="text-zinc-600 leading-relaxed">{product.fabricInfo}</p>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 text-xs text-zinc-600">
+              {/* India PIN Code Serviceability Check */}
+              <div className="p-4 rounded-xl bg-white border border-zinc-200/80 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-900">
+                    <MapPin className="w-3.5 h-3.5 text-zinc-700" />
+                    <span>Check India Delivery Availability</span>
+                  </div>
+                  <span className="text-[11px] text-zinc-500">
+                    {siteSettings.deliveryAvailable === false
+                      ? 'Temporarily Paused'
+                      : 'Delivery Available Across India'}
+                  </span>
+                </div>
+                <form onSubmit={handleCheckPin} className="flex gap-2">
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={pinInput}
+                    onChange={(e) => {
+                      setPinInput(e.target.value.replace(/\D/g, '').slice(0, 6));
+                      if (pinResult) setPinResult(null);
+                    }}
+                    placeholder="Enter 6-digit PIN code (e.g. 400001)"
+                    className="flex-1 min-w-0 px-3 py-2 text-xs font-mono bg-zinc-50 border border-zinc-200 rounded-lg text-zinc-900 placeholder:font-sans placeholder:text-zinc-400 focus:outline-none focus:border-zinc-900"
+                  />
+                  <button
+                    type="submit"
+                    disabled={checkingPin}
+                    className="px-4 py-2 text-xs font-medium bg-zinc-950 text-white rounded-lg hover:bg-zinc-800 disabled:opacity-50 transition-colors cursor-pointer shrink-0 inline-flex items-center gap-1.5"
+                  >
+                    {checkingPin && <Loader2 className="w-3 h-3 animate-spin" />}
+                    <span>Check</span>
+                  </button>
+                </form>
+                {pinResult && (
+                  <div
+                    className={`text-xs rounded-lg px-3 py-2 border ${
+                      pinResult.serviceable
+                        ? 'bg-emerald-50/70 border-emerald-200 text-emerald-800'
+                        : 'bg-red-50/70 border-red-200 text-red-700'
+                    }`}
+                  >
+                    <p className="font-medium">{pinResult.message}</p>
+                    {pinResult.serviceable && (
+                      <p className="text-[11px] mt-0.5 opacity-90">
+                        Estimated delivery: {getEstimatedDeliveryRange(pinResult.estimatedDays || siteSettings.estimatedDeliveryDays)}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 text-xs text-zinc-600">
                 <div className="flex items-start gap-2.5 p-3.5 rounded-xl bg-white border border-zinc-200/80">
                   <Truck className="w-4 h-4 text-zinc-800 shrink-0 mt-0.5" />
                   <span>
-                    Complimentary shipping on orders over ${siteSettings.freeShippingThreshold}.
+                    Delivery Available Across India · Free shipping over{' '}
+                    {formatINR(siteSettings.freeShippingThreshold)} ({siteSettings.estimatedDeliveryDays || '3–5 business days'}).
                   </span>
                 </div>
                 <div className="flex items-start gap-2.5 p-3.5 rounded-xl bg-white border border-zinc-200/80">
                   <ShieldCheck className="w-4 h-4 text-zinc-800 shrink-0 mt-0.5" />
-                  <span>Cash on Delivery & verified bank transfer supported.</span>
+                  <span>Cash on Delivery (COD) — Pay securely when your order arrives at your doorstep.</span>
                 </div>
               </div>
             </div>
@@ -418,7 +541,7 @@ export function ProductDetailPage({ productId }: ProductDetailPageProps) {
                     <th className="py-2.5 px-3">Chest</th>
                     <th className="py-2.5 px-3">Waist</th>
                     <th className="py-2.5 px-3">Shoulder</th>
-                    <th className="py-2.5 pl-3">US / EU</th>
+                    <th className="py-2.5 pl-3">India (Chest in)</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-100 font-mono tabular-nums text-zinc-800">
@@ -428,7 +551,7 @@ export function ProductDetailPage({ productId }: ProductDetailPageProps) {
                       <td className="py-3 px-3">{row.chest}</td>
                       <td className="py-3 px-3">{row.waist}</td>
                       <td className="py-3 px-3">{row.shoulder}</td>
-                      <td className="py-3 pl-3">{row.us}</td>
+                      <td className="py-3 pl-3">{row.indiaIn}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -436,7 +559,7 @@ export function ProductDetailPage({ productId }: ProductDetailPageProps) {
             </div>
             <div className="mt-5 flex items-center gap-2 text-xs text-zinc-500">
               <Check className="w-3.5 h-3.5 text-zinc-900" />
-              <span>Model is 186 cm / 6&apos;1&quot; wearing size L for a clean contemporary drape.</span>
+              <span>Model is 183 cm (6&apos;0&quot;) wearing size L for a clean contemporary drape.</span>
             </div>
           </div>
         </div>
