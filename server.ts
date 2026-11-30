@@ -1,10 +1,70 @@
 import 'dotenv/config';
+import fs from 'fs';
 import path from 'path';
-import express, { NextFunction, Request, Response } from 'express';
-import { createServer as createViteServer } from 'vite';
+import { fileURLToPath } from 'url';
+import express from 'express';
+import type { NextFunction, Request, Response } from 'express';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
+
+interface FirebaseAppletConfig {
+  projectId: string;
+  apiKey: string;
+  firestoreDatabaseId: string;
+}
+
+let cachedFirebaseConfig: FirebaseAppletConfig | null = null;
+function getFirebaseAppletConfig(): FirebaseAppletConfig | null {
+  if (cachedFirebaseConfig) return cachedFirebaseConfig;
+  try {
+    const raw = fs.readFileSync(path.resolve(__dirname, 'firebase-applet-config.json'), 'utf8');
+    const parsed = JSON.parse(raw) as Partial<FirebaseAppletConfig>;
+    if (parsed.projectId && parsed.apiKey && parsed.firestoreDatabaseId) {
+      cachedFirebaseConfig = {
+        projectId: parsed.projectId,
+        apiKey: parsed.apiKey,
+        firestoreDatabaseId: parsed.firestoreDatabaseId,
+      };
+      return cachedFirebaseConfig;
+    }
+  } catch {
+    // Config file unavailable
+  }
+  return null;
+}
+
+type FirestoreRestField = {
+  stringValue?: string;
+  integerValue?: string;
+  doubleValue?: number;
+  booleanValue?: boolean;
+};
+
+function readFsNumber(field?: FirestoreRestField, fallback = 0): number {
+  if (!field) return fallback;
+  if (field.integerValue !== undefined) {
+    const n = Number(field.integerValue);
+    return Number.isFinite(n) ? n : fallback;
+  }
+  if (typeof field.doubleValue === 'number' && Number.isFinite(field.doubleValue)) {
+    return field.doubleValue;
+  }
+  return fallback;
+}
+
+async function fetchPublicFirestoreDoc(
+  docPath: string
+): Promise<Record<string, FirestoreRestField> | null> {
+  const cfg = getFirebaseAppletConfig();
+  if (!cfg) return null;
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(cfg.firestoreDatabaseId)}/documents/${docPath}?key=${encodeURIComponent(cfg.apiKey)}`;
+  const resp = await fetch(url, { signal: AbortSignal.timeout(8_000) });
+  if (!resp.ok) return null;
+  const json = (await resp.json()) as { fields?: Record<string, FirestoreRestField> };
+  return json.fields || null;
+}
 
 // ============================================================================
 // Security: In-Memory Rate Limiter for API Routes
@@ -66,6 +126,7 @@ async function getShiprocketAuthToken(email: string, password: string): Promise<
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email, password }),
+    signal: AbortSignal.timeout(10_000),
   });
   if (!resp.ok) {
     throw new Error('Shipping provider authentication failed.');
@@ -85,6 +146,7 @@ async function getShiprocketAuthToken(email: string, password: string): Promise<
 // ============================================================================
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(express.json({ limit: '256kb' }));
 
@@ -95,6 +157,10 @@ async function startServer() {
     next();
   });
   app.use('/api', apiRateLimiter);
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true, status: 'healthy' });
+  });
 
   // 1. Public Store Shipping & Payment Mode Readiness (COD Only, NO secrets returned)
   const handleConfigStatus = (_req: Request, res: Response) => {
@@ -147,6 +213,7 @@ async function startServer() {
 
       const srResp = await fetch(url.toString(), {
         headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(10_000),
       });
 
       if (!srResp.ok) {
@@ -216,20 +283,137 @@ async function startServer() {
     }
   });
 
+  // 3. Authoritative Server-Side Order Total Verification (mirrors firestore.rules 1:1)
+  app.post('/api/orders/verify-totals', async (req: Request, res: Response) => {
+    const rawItems = Array.isArray(req.body?.items) ? req.body.items.slice(0, 7) : [];
+    const rawPromo = typeof req.body?.promoCode === 'string' ? req.body.promoCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32) : '';
+
+    if (rawItems.length === 0) {
+      res.status(400).json({ error: 'At least one cart item is required to verify order totals.' });
+      return;
+    }
+
+    try {
+      const verifiedItems: Array<{ productId: string; unitPrice: number; quantity: number; lineTotal: number }> = [];
+      for (const item of rawItems) {
+        const productId = typeof item?.productId === 'string' ? item.productId.trim() : '';
+        const quantity = Math.max(1, Math.min(20, Math.round(Number(item?.quantity) || 1)));
+        if (!/^[a-zA-Z0-9_-]{1,128}$/.test(productId)) {
+          res.status(400).json({ error: 'Invalid product identifier in cart.' });
+          return;
+        }
+        const fields = await fetchPublicFirestoreDoc(`products/${encodeURIComponent(productId)}`);
+        if (!fields) {
+          res.status(404).json({ error: `Product "${productId}" is not available in the live catalog.` });
+          return;
+        }
+        const basePrice = Math.round(readFsNumber(fields.price, 0));
+        const discPrice = Math.round(readFsNumber(fields.discountPrice, 0));
+        const unitPrice = discPrice > 0 && discPrice < basePrice ? discPrice : basePrice;
+        if (unitPrice < 1) {
+          res.status(400).json({ error: `Invalid pricing for product "${productId}".` });
+          return;
+        }
+        verifiedItems.push({
+          productId,
+          unitPrice,
+          quantity,
+          lineTotal: unitPrice * quantity,
+        });
+      }
+
+      const subtotal = verifiedItems.reduce((sum, i) => sum + i.lineTotal, 0);
+
+      let promoCode = '';
+      let discountAmount = 0;
+      let promoError: string | null = null;
+      if (rawPromo) {
+        const promoFields = await fetchPublicFirestoreDoc(`promotions/${encodeURIComponent(rawPromo)}`);
+        if (!promoFields || promoFields.active?.booleanValue !== true) {
+          promoError = `Promo code ${rawPromo} is not active.`;
+        } else {
+          const minOrder = Math.round(readFsNumber(promoFields.minOrderAmount, 0));
+          const promoVal = Math.round(readFsNumber(promoFields.value, 0));
+          const promoType = promoFields.type?.stringValue || 'percentage';
+          const expiresAt = promoFields.expiresAt?.stringValue || '';
+          if (expiresAt && new Date(expiresAt) < new Date()) {
+            promoError = `Promo code ${rawPromo} has expired.`;
+          } else if (subtotal < minOrder) {
+            promoError = `Minimum order of ₹${minOrder.toLocaleString('en-IN')} required for ${rawPromo}.`;
+          } else {
+            promoCode = rawPromo;
+            discountAmount =
+              promoType === 'percentage'
+                ? Math.round((subtotal * promoVal) / 100)
+                : Math.min(subtotal, promoVal);
+          }
+        }
+      }
+
+      const settingsFields = await fetchPublicFirestoreDoc('siteSettings/store');
+      const freeThreshold = settingsFields
+        ? Math.round(readFsNumber(settingsFields.freeShippingThreshold, 999))
+        : 999;
+      const stdShipping = settingsFields
+        ? Math.round(readFsNumber(settingsFields.standardShippingCost, 79))
+        : 79;
+
+      const netAfterDiscount = Math.max(0, subtotal - discountAmount);
+      const shippingCost = netAfterDiscount >= freeThreshold ? 0 : stdShipping;
+      const total = subtotal - discountAmount + shippingCost;
+
+      res.json({
+        verified: true,
+        currency: 'INR',
+        paymentMethod: 'COD',
+        items: verifiedItems,
+        subtotal,
+        promoCode,
+        discountAmount,
+        promoError,
+        freeShippingThreshold: freeThreshold,
+        shippingCost,
+        total,
+      });
+    } catch (err) {
+      console.error('Order total verification error:', err);
+      res.status(502).json({ error: 'Unable to verify live catalog totals right now.' });
+    }
+  });
+
   // Return clean 404 JSON for unknown /api routes instead of falling through to SPA HTML
   app.all('/api/*', (_req: Request, res: Response) => {
     res.status(404).json({ error: 'API endpoint not found.' });
   });
 
+  // Clean JSON error handler for malformed JSON bodies or unexpected API errors
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api')) {
+      const status =
+        typeof err === 'object' &&
+        err !== null &&
+        'status' in err &&
+        typeof (err as { status?: unknown }).status === 'number'
+          ? (err as { status: number }).status
+          : 500;
+      res.status(status >= 400 && status < 600 ? status : 500).json({
+        error: status === 400 ? 'Invalid JSON request payload.' : 'Internal server error.',
+      });
+      return;
+    }
+    next(err);
+  });
+
   // Frontend Vite Dev Middleware or Static Production Serving
   if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(process.cwd(), 'dist');
+    const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
     app.get('*', (_req: Request, res: Response) => {
       res.sendFile(path.join(distPath, 'index.html'));

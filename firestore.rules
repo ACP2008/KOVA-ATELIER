@@ -15,7 +15,9 @@ service cloud.firestore {
     }
 
     function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn()
+        && 'email_verified' in request.auth.token
+        && request.auth.token.email_verified == true;
     }
 
     function isOwner(uid) {
@@ -25,19 +27,24 @@ service cloud.firestore {
     function hasFirestoreAdminRole() {
       return isSignedIn()
         && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
-        && (
-          !('role' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data) ||
-          get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'admin'
-        );
+        && isFirestoreAdminDoc(get(/databases/$(database)/documents/admins/$(request.auth.uid)).data);
+    }
+
+    function isFirestoreAdminDoc(adminData) {
+      return !('role' in adminData) || adminData.role == 'admin';
     }
 
     function isAdmin() {
       return isSignedIn() && (
-        hasFirestoreAdminRole() ||
-        (isVerifiedUser() && (
-          request.auth.token.email == 'acp161008@gmail.com' ||
-          request.auth.token.email == 'ayushprajapti1610@gmail.com'
-        ))
+        (
+          isVerifiedUser() &&
+          'email' in request.auth.token &&
+          (
+            request.auth.token.email == 'acp161008@gmail.com' ||
+            request.auth.token.email == 'ayushprajapti1610@gmail.com'
+          )
+        ) ||
+        hasFirestoreAdminRole()
       );
     }
 
@@ -55,6 +62,10 @@ service cloud.firestore {
 
     function isValidEmail(email) {
       return email is string && email.size() >= 5 && email.size() <= 120 && email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$');
+    }
+
+    function isNumeric(val) {
+      return val is int || val is float;
     }
 
     // =========================================================
@@ -162,56 +173,55 @@ service cloud.firestore {
         && (!('pinCode' in addr) || (addr.pinCode is string && addr.pinCode.size() <= 10));
     }
 
-    function getEffectiveProductPrice(productId) {
-      let prod = get(/databases/$(database)/documents/products/$(productId)).data;
-      return ('discountPrice' in prod && prod.discountPrice is number && prod.discountPrice > 0 && prod.discountPrice < prod.price)
+    function getEffectivePrice(prod) {
+      return ('discountPrice' in prod && prod.discountPrice > 0 && prod.discountPrice < prod.price)
         ? prod.discountPrice
         : prod.price;
     }
 
-    function isValidOrderItemShape(item) {
+    function isValidOrderItem(item) {
       return item is map
+        && item.size() == 8
         && item.keys().hasAll(['productId', 'name', 'sku', 'price', 'quantity', 'size', 'color', 'image'])
-        && item.keys().hasOnly(['productId', 'name', 'sku', 'price', 'quantity', 'size', 'color', 'image'])
-        && isValidId(item.productId)
-        && item.name is string && item.name.size() >= 1 && item.name.size() <= 120
-        && item.sku is string && item.sku.size() >= 1 && item.sku.size() <= 40
+        && item.productId is string && item.productId.size() <= 128 && item.productId.matches('^[a-zA-Z0-9_\\-]+$')
+        && item.name is string && item.name.size() <= 120
+        && item.sku is string && item.sku.size() <= 40
         && item.price is int && item.price >= 1 && item.price <= 500000
         && item.quantity is int && item.quantity >= 1 && item.quantity <= 20
-        && item.size is string && item.size.size() >= 1 && item.size.size() <= 20
-        && item.color is string && item.color.size() >= 1 && item.color.size() <= 40
-        && item.image is string && item.image.size() >= 1 && item.image.size() <= 1500
+        && item.size is string && item.size.size() <= 20
+        && item.color is string && item.color.size() <= 40
+        && item.image is string && item.image.size() <= 1500
         && !item.image.matches('^(data:|blob:|file:).*');
     }
 
-    function isItemPriceValidAt(items, idx) {
-      return idx >= items.size() || (
-        isValidOrderItemShape(items[idx]) &&
-        exists(/databases/$(database)/documents/products/$(items[idx].productId)) &&
-        items[idx].price == getEffectiveProductPrice(items[idx].productId)
-      );
+    function isItemPriceMatchingCatalog(productId, price) {
+      let prodPath = /databases/$(database)/documents/products/$(productId);
+      return exists(prodPath) && price == getEffectivePrice(get(prodPath).data);
     }
 
-    function itemSubtotalAt(items, idx) {
-      return idx < items.size() ? (items[idx].price * items[idx].quantity) : 0;
+    function isItemPriceValid(item) {
+      return isValidOrderItem(item) && isItemPriceMatchingCatalog(item.productId, item.price);
     }
 
     function computeServerSubtotal(items) {
-      return itemSubtotalAt(items, 0)
-        + itemSubtotalAt(items, 1)
-        + itemSubtotalAt(items, 2)
-        + itemSubtotalAt(items, 3)
-        + itemSubtotalAt(items, 4)
-        + itemSubtotalAt(items, 5)
-        + itemSubtotalAt(items, 6);
+      let n = items.size();
+      return (items[0].price * items[0].quantity)
+        + (n > 1 ? items[1].price * items[1].quantity : 0)
+        + (n > 2 ? items[2].price * items[2].quantity : 0)
+        + (n > 3 ? items[3].price * items[3].quantity : 0)
+        + (n > 4 ? items[4].price * items[4].quantity : 0)
+        + (n > 5 ? items[5].price * items[5].quantity : 0)
+        + (n > 6 ? items[6].price * items[6].quantity : 0);
     }
 
     function isPromoMatchingDiscount(promo, subtotal, discountAmount) {
       return promo.active == true
+        && isNumeric(promo.minOrderAmount)
+        && isNumeric(promo.value)
         && subtotal >= promo.minOrderAmount
         && (
-          (promo.type == 'percentage' && discountAmount == int(math.round((subtotal * promo.value) / 100.0))) ||
-          (promo.type == 'fixed' && discountAmount == (promo.value > subtotal ? subtotal : promo.value))
+          (promo.type == 'percentage' && discountAmount == math.round((subtotal * promo.value) / 100.0)) ||
+          (promo.type == 'fixed' && discountAmount == (promo.value > subtotal ? subtotal : math.round(promo.value)))
         );
     }
 
@@ -230,8 +240,8 @@ service cloud.firestore {
 
     function getStoreShippingCost(netAmount) {
       let s = get(/databases/$(database)/documents/siteSettings/store).data;
-      let threshold = ('freeShippingThreshold' in s && s.freeShippingThreshold is number) ? s.freeShippingThreshold : 999;
-      let stdCost = ('standardShippingCost' in s && s.standardShippingCost is number) ? s.standardShippingCost : 79;
+      let threshold = 'freeShippingThreshold' in s ? s.freeShippingThreshold : 999;
+      let stdCost = 'standardShippingCost' in s ? s.standardShippingCost : 79;
       return netAmount >= threshold ? 0 : stdCost;
     }
 
@@ -241,14 +251,71 @@ service cloud.firestore {
         : shippingCost == (netAmount >= 999 ? 0 : 79);
     }
 
-    function isValidOrderBase(data) {
-      return data.keys().hasAll([
+    function isValidOrderServerPricing(data) {
+      let items = data.items;
+      let n = items.size();
+      return isItemPriceValid(items[0])
+        && (n < 2 || isItemPriceValid(items[1]))
+        && (n < 3 || isItemPriceValid(items[2]))
+        && (n < 4 || isItemPriceValid(items[3]))
+        && (n < 5 || isItemPriceValid(items[4]))
+        && (n < 6 || isItemPriceValid(items[5]))
+        && (n < 7 || isItemPriceValid(items[6]))
+        && data.subtotal == computeServerSubtotal(items)
+        && isPromoDiscountValid(data.promoCode, data.subtotal, data.discountAmount)
+        && isValidShippingCost(data.subtotal - data.discountAmount, data.shippingCost);
+    }
+
+    function isValidOrderCreate(data) {
+      let k = data.keys();
+      return k.hasAll([
           'orderNumber', 'userId', 'customerName', 'customerEmail', 'customerPhone',
           'shippingAddress', 'items', 'subtotal', 'promoCode', 'discountAmount',
           'shippingCost', 'total', 'paymentMethod', 'paymentStatus', 'status',
           'notes', 'createdAt', 'updatedAt'
         ])
-        && data.keys().hasOnly([
+        && k.hasOnly([
+          'orderNumber', 'userId', 'customerName', 'customerEmail', 'customerPhone',
+          'shippingAddress', 'items', 'subtotal', 'promoCode', 'discountAmount',
+          'shippingCost', 'total', 'paymentMethod', 'paymentStatus', 'status',
+          'notes', 'shippingProvider', 'trackingNumber', 'estimatedDelivery',
+          'currency', 'createdAt', 'updatedAt'
+        ])
+        && data.userId == request.auth.uid
+        && data.paymentMethod == 'COD'
+        && data.paymentStatus == 'Pending'
+        && data.status == 'Placed'
+        && data.createdAt == request.time
+        && data.updatedAt == request.time
+        && data.orderNumber is string && data.orderNumber.size() >= 4 && data.orderNumber.size() <= 32 && data.orderNumber.matches('^[A-Z0-9\\-]+$')
+        && data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 100
+        && isValidEmail(data.customerEmail)
+        && data.customerPhone is string && data.customerPhone.size() <= 30 && data.customerPhone.matches('^[+]91 [6-9][0-9]{4} [0-9]{5}$')
+        && isValidShippingAddress(data.shippingAddress)
+        && 'pinCode' in data.shippingAddress && data.shippingAddress.pinCode.matches('^[1-9][0-9]{5}$')
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 7
+        && data.subtotal is int && data.subtotal >= 1 && data.subtotal <= 5000000
+        && data.promoCode is string && data.promoCode.size() <= 32
+        && data.discountAmount is int && data.discountAmount >= 0 && data.discountAmount <= data.subtotal
+        && data.shippingCost is int && data.shippingCost >= 0 && data.shippingCost <= 10000
+        && data.total is int && data.total == (data.subtotal - data.discountAmount + data.shippingCost)
+        && data.notes is string && data.notes.size() <= 500
+        && (!('shippingProvider' in data) || (data.shippingProvider is string && data.shippingProvider.size() <= 80))
+        && (!('trackingNumber' in data) || (data.trackingNumber is string && data.trackingNumber.size() <= 80))
+        && (!('estimatedDelivery' in data) || (data.estimatedDelivery is string && data.estimatedDelivery.size() <= 80))
+        && (!('currency' in data) || data.currency == 'INR')
+        && isValidOrderServerPricing(data);
+    }
+
+    function isValidOrderBase(data) {
+      let k = data.keys();
+      return k.hasAll([
+          'orderNumber', 'userId', 'customerName', 'customerEmail', 'customerPhone',
+          'shippingAddress', 'items', 'subtotal', 'promoCode', 'discountAmount',
+          'shippingCost', 'total', 'paymentMethod', 'paymentStatus', 'status',
+          'notes', 'createdAt', 'updatedAt'
+        ])
+        && k.hasOnly([
           'orderNumber', 'userId', 'customerName', 'customerEmail', 'customerPhone',
           'shippingAddress', 'items', 'subtotal', 'promoCode', 'discountAmount',
           'shippingCost', 'total', 'paymentMethod', 'paymentStatus', 'status',
@@ -261,8 +328,7 @@ service cloud.firestore {
         && isValidEmail(data.customerEmail)
         && data.customerPhone is string && data.customerPhone.size() >= 6 && data.customerPhone.size() <= 30
         && isValidShippingAddress(data.shippingAddress)
-        && data.items is list && data.items.size() >= 1 && data.items.size() <= 7
-        && isValidOrderItemShape(data.items[0])
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 7 && data.items[0] is map
         && data.subtotal is int && data.subtotal >= 1 && data.subtotal <= 5000000
         && data.promoCode is string && data.promoCode.size() <= 32
         && data.discountAmount is int && data.discountAmount >= 0 && data.discountAmount <= data.subtotal
@@ -280,19 +346,6 @@ service cloud.firestore {
         && (!('currency' in data) || data.currency in ['INR'])
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
-    }
-
-    function isValidOrderServerPricing(data) {
-      return isItemPriceValidAt(data.items, 0)
-        && isItemPriceValidAt(data.items, 1)
-        && isItemPriceValidAt(data.items, 2)
-        && isItemPriceValidAt(data.items, 3)
-        && isItemPriceValidAt(data.items, 4)
-        && isItemPriceValidAt(data.items, 5)
-        && isItemPriceValidAt(data.items, 6)
-        && data.subtotal == computeServerSubtotal(data.items)
-        && isPromoDiscountValid(data.promoCode, data.subtotal, data.discountAmount)
-        && isValidShippingCost(data.subtotal - data.discountAmount, data.shippingCost);
     }
 
     function isValidUserProfile(data, userId) {
@@ -476,19 +529,7 @@ service cloud.firestore {
       allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
       allow create: if isSignedIn()
         && isValidId(orderId)
-        && isValidOrderBase(incoming())
-        && incoming().userId == request.auth.uid
-        && incoming().paymentMethod == 'COD'
-        && incoming().paymentStatus == 'Pending'
-        && incoming().status == 'Placed'
-        && !('razorpayOrderId' in incoming())
-        && !('razorpayPaymentId' in incoming())
-        && incoming().customerPhone.matches('^[+]91 [6-9][0-9]{4} [0-9]{5}$')
-        && incoming().shippingAddress.pinCode is string
-        && incoming().shippingAddress.pinCode.matches('^[1-9][0-9]{5}$')
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && isValidOrderServerPricing(incoming());
+        && isValidOrderCreate(incoming());
       allow update: if (isAdmin() || isSignedIn())
         && isValidId(orderId)
         && isValidOrderBase(incoming())
@@ -614,22 +655,22 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 8. Admin Notifications (Atomic Batch Enforcement + Anti-Replay Guard)
+    // 8. Admin Notifications (Deterministic Order-Bound Anti-Replay Guard)
     match /notifications/{notificationId} {
       allow get: if isValidId(notificationId) && isAdmin();
       allow list: if isAdmin();
-      allow create: if (isAdmin() || isSignedIn())
+      allow create: if isSignedIn()
         && isValidId(notificationId)
         && isValidNotification(incoming())
         && incoming().createdAt == request.time
         && (
           isAdmin() ||
           (
-            isSignedIn() &&
             incoming().type == 'new_order' &&
             incoming().read == false &&
-            !exists(/databases/$(database)/documents/orders/$(incoming().relatedId)) &&
-            existsAfter(/databases/$(database)/documents/orders/$(incoming().relatedId))
+            notificationId == ('notif-ord-' + incoming().relatedId) &&
+            exists(/databases/$(database)/documents/orders/$(incoming().relatedId)) &&
+            get(/databases/$(database)/documents/orders/$(incoming().relatedId)).data.userId == request.auth.uid
           )
         );
       allow update: if isValidId(notificationId)

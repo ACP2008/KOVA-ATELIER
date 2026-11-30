@@ -12,6 +12,8 @@ import {
 } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
 import {
+  calculateOrderTotals,
+  calculatePromoDiscountAmount,
   placeCustomerOrder,
   updateUserProfileFields,
   validatePromoCode,
@@ -61,9 +63,7 @@ export function CheckoutPage() {
   const lastCheckedPinRef = useRef<string>('');
 
   const [promoInput, setPromoInput] = useState('');
-  const [appliedPromo, setAppliedPromo] = useState<{ promo: Promotion; discount: number } | null>(
-    null
-  );
+  const [appliedPromo, setAppliedPromo] = useState<Promotion | null>(null);
   const [promoError, setPromoError] = useState('');
   const [promoChecking, setPromoChecking] = useState(false);
 
@@ -72,17 +72,42 @@ export function CheckoutPage() {
   const idempotentOrderRef = useRef<{ signature: string; orderId: string } | null>(null);
 
   const [placedReceipt, setPlacedReceipt] = useState<{
+    orderId: string;
     orderNumber: string;
+    subtotal: number;
+    promoCode: string;
+    discountAmount: number;
+    shippingCost: number;
     total: number;
+    itemCount: number;
     estimatedDelivery: string;
   } | null>(null);
+
+  const promoEvaluation = useMemo(
+    () => calculatePromoDiscountAmount(appliedPromo, cartSubtotal),
+    [appliedPromo, cartSubtotal]
+  );
+
+  const activePromoCode = appliedPromo && promoEvaluation.eligible ? appliedPromo.code : '';
+  const discountAmount = promoEvaluation.eligible ? promoEvaluation.discountAmount : 0;
+
+  const orderTotals = useMemo(
+    () =>
+      calculateOrderTotals({
+        subtotal: cartSubtotal,
+        discountAmount,
+        freeShippingThreshold: siteSettings.freeShippingThreshold,
+        standardShippingCost: siteSettings.standardShippingCost,
+      }),
+    [cartSubtotal, discountAmount, siteSettings.freeShippingThreshold, siteSettings.standardShippingCost]
+  );
 
   const cartSignature = useMemo(() => {
     const itemsSig = cart
       .map((c) => `${c.productId}:${c.size}:${c.color}:${c.quantity}:${c.price}`)
       .join('|');
-    return `${user?.uid || 'anon'}::${appliedPromo?.promo.code || ''}::${itemsSig}`;
-  }, [cart, user?.uid, appliedPromo?.promo.code]);
+    return `${user?.uid || 'anon'}::${activePromoCode}::${orderTotals.total}::${itemsSig}`;
+  }, [cart, user?.uid, activePromoCode, orderTotals.total]);
 
   useEffect(() => {
     if (userProfile) {
@@ -177,11 +202,8 @@ export function CheckoutPage() {
     }
   }, [pinCode, checkPinServiceability]);
 
-  const discountAmount = appliedPromo ? appliedPromo.discount : 0;
-  const netAfterDiscount = Math.max(0, cartSubtotal - discountAmount);
-  const shippingCost =
-    netAfterDiscount >= siteSettings.freeShippingThreshold ? 0 : siteSettings.standardShippingCost;
-  const finalTotal = netAfterDiscount + shippingCost;
+  const shippingCost = orderTotals.shippingCost;
+  const finalTotal = orderTotals.total;
   const estimatedWindow = getEstimatedDeliveryRange(
     pinResult?.estimatedDays || siteSettings.estimatedDeliveryDays
   );
@@ -192,7 +214,7 @@ export function CheckoutPage() {
     try {
       const result = await validatePromoCode(promoInput, cartSubtotal);
       if (result.valid && result.promo) {
-        setAppliedPromo({ promo: result.promo, discount: result.discountAmount });
+        setAppliedPromo(result.promo);
         addToast(
           'success',
           'Promotion Applied',
@@ -226,6 +248,11 @@ export function CheckoutPage() {
 
     if (customerName.trim().length < 2) {
       addToast('error', 'Full Name Required', 'Please enter your full name (at least 2 characters).');
+      return;
+    }
+
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(customerEmail.trim())) {
+      addToast('error', 'Invalid Email Address', 'Please enter a valid email address.');
       return;
     }
 
@@ -337,7 +364,7 @@ export function CheckoutPage() {
           color: c.color,
           image: c.image,
         })),
-        promoCode: appliedPromo?.promo.code || '',
+        promoCode: activePromoCode,
         discountAmount,
         shippingCost,
         notes,
@@ -345,6 +372,7 @@ export function CheckoutPage() {
         estimatedDelivery: deliveryLabel,
       });
 
+      const placedItemCount = cart.slice(0, 7).reduce((sum, item) => sum + item.quantity, 0);
       idempotentOrderRef.current = null;
 
       updateUserProfileFields(user.uid, {
@@ -361,8 +389,14 @@ export function CheckoutPage() {
       }).catch(() => {});
 
       setPlacedReceipt({
+        orderId: result.orderId,
         orderNumber: result.orderNumber,
+        subtotal: result.subtotal,
+        promoCode: result.promoCode,
+        discountAmount: result.discountAmount,
+        shippingCost: result.shippingCost,
         total: result.total,
+        itemCount: placedItemCount,
         estimatedDelivery: deliveryLabel,
       });
       clearCart();
@@ -370,16 +404,33 @@ export function CheckoutPage() {
     } catch (err) {
       console.error('Order checkout error:', err);
       const rawMsg = err instanceof Error ? err.message : '';
-      const isRawJson = rawMsg.trim().startsWith('{');
-      addToast(
-        'error',
-        'Checkout Could Not Be Completed',
-        !isRawJson && rawMsg
-          ? rawMsg
-          : !isCatalogSeeded
-            ? 'Please sign in as the store admin once to initialize the Firestore product catalog before placing live orders.'
-            : 'Could not verify order totals against the server. Please refresh your bag and try again.'
-      );
+      let displayMessage =
+        !isCatalogSeeded
+          ? 'Please sign in as the store admin once to initialize the Firestore product catalog before placing live orders.'
+          : 'Unable to complete your order right now. Please refresh your bag and try again.';
+
+      if (rawMsg.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(rawMsg) as { error?: string };
+          const inner = (parsed.error || '').toLowerCase();
+          if (inner.includes('offline') || inner.includes('unavailable') || inner.includes('network')) {
+            displayMessage =
+              'Network connection interrupted while saving your order. Please check your connection and try again.';
+          } else if (inner.includes('quota')) {
+            displayMessage =
+              'The store database temporarily reached its daily quota limit. Please try again later.';
+          } else if (inner.includes('permission')) {
+            displayMessage =
+              'Order verification was rejected by server security rules. Please verify your cart items, promo code, and sign-in session, then try again.';
+          }
+        } catch {
+          // Keep default helpful message
+        }
+      } else if (rawMsg) {
+        displayMessage = rawMsg;
+      }
+
+      addToast('error', 'Checkout Could Not Be Completed', displayMessage);
     } finally {
       submittingRef.current = false;
       setPlacingOrder(false);
@@ -403,13 +454,37 @@ export function CheckoutPage() {
               <span className="font-mono font-semibold text-zinc-950">
                 {placedReceipt.orderNumber}
               </span>{' '}
-              has been placed and is queued for dispatch across India.
+              ({placedReceipt.itemCount} {placedReceipt.itemCount === 1 ? 'item' : 'items'}) has been placed and is queued for dispatch across India.
             </p>
           </div>
 
           <div className="bg-zinc-50 border border-zinc-200/80 rounded-xl p-4 text-left space-y-2.5 text-xs">
+            <div className="flex justify-between gap-4">
+              <span className="text-zinc-500 shrink-0">Order Reference ID</span>
+              <span className="font-mono text-zinc-900 truncate">{placedReceipt.orderId}</span>
+            </div>
             <div className="flex justify-between">
-              <span className="text-zinc-500">Total Amount (INR)</span>
+              <span className="text-zinc-500">Subtotal</span>
+              <span className="font-mono text-zinc-900 tabular-nums">
+                {formatINR(placedReceipt.subtotal)}
+              </span>
+            </div>
+            {placedReceipt.discountAmount > 0 && (
+              <div className="flex justify-between text-emerald-700">
+                <span>Discount ({placedReceipt.promoCode})</span>
+                <span className="font-mono tabular-nums">
+                  -{formatINR(placedReceipt.discountAmount)}
+                </span>
+              </div>
+            )}
+            <div className="flex justify-between">
+              <span className="text-zinc-500">Shipping (India)</span>
+              <span className="font-mono text-zinc-900 tabular-nums">
+                {placedReceipt.shippingCost === 0 ? 'Free' : formatINR(placedReceipt.shippingCost)}
+              </span>
+            </div>
+            <div className="flex justify-between pt-2 border-t border-zinc-200">
+              <span className="text-zinc-700 font-medium">Total Payable on Delivery (INR)</span>
               <span className="font-mono font-semibold text-zinc-950 tabular-nums">
                 {formatINR(placedReceipt.total)}
               </span>
@@ -854,11 +929,29 @@ export function CheckoutPage() {
                 </button>
               </div>
               {promoError && <p className="text-xs text-red-600">{promoError}</p>}
-              {appliedPromo && (
+              {appliedPromo && promoEvaluation.eligible && (
                 <div className="flex items-center justify-between text-xs text-emerald-700 pt-1">
                   <span>
-                    Code <span className="font-mono font-semibold">{appliedPromo.promo.code}</span>{' '}
-                    applied
+                    Code <span className="font-mono font-semibold">{appliedPromo.code}</span>{' '}
+                    applied ({appliedPromo.type === 'percentage' ? `${appliedPromo.value}% off` : `${formatINR(appliedPromo.value)} off`})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAppliedPromo(null);
+                      setPromoInput('');
+                      setPromoError('');
+                    }}
+                    className="text-zinc-500 underline cursor-pointer"
+                  >
+                    Remove
+                  </button>
+                </div>
+              )}
+              {appliedPromo && !promoEvaluation.eligible && (
+                <div className="flex items-center justify-between text-xs text-amber-700 pt-1 gap-2">
+                  <span>
+                    {promoEvaluation.reason || `Minimum order of ${formatINR(appliedPromo.minOrderAmount)} required for ${appliedPromo.code}.`}
                   </span>
                   <button
                     type="button"
@@ -866,7 +959,7 @@ export function CheckoutPage() {
                       setAppliedPromo(null);
                       setPromoInput('');
                     }}
-                    className="text-zinc-500 underline cursor-pointer"
+                    className="text-zinc-500 underline cursor-pointer shrink-0"
                   >
                     Remove
                   </button>
@@ -878,11 +971,11 @@ export function CheckoutPage() {
             <div className="pt-4 border-t border-zinc-200/80 space-y-2.5 text-sm">
               <div className="flex justify-between text-zinc-600">
                 <span>Subtotal</span>
-                <span className="font-mono tabular-nums">{formatINR(cartSubtotal)}</span>
+                <span className="font-mono tabular-nums">{formatINR(orderTotals.subtotal)}</span>
               </div>
-              {discountAmount > 0 && (
+              {discountAmount > 0 && activePromoCode && (
                 <div className="flex justify-between text-emerald-700">
-                  <span>Discount ({appliedPromo?.promo.code})</span>
+                  <span>Discount ({activePromoCode})</span>
                   <span className="font-mono tabular-nums">-{formatINR(discountAmount)}</span>
                 </div>
               )}

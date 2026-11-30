@@ -126,31 +126,31 @@ export function Footer() {
               Connect
             </h3>
             <div className="flex flex-row flex-wrap gap-x-5 gap-y-2 md:flex-col md:gap-0 md:space-y-2.5 text-sm">
-              {siteSettings.instagramUrl && (
+              {/^https?:\/\//i.test((siteSettings.instagramUrl || '').trim()) && (
                 <a
-                  href={siteSettings.instagramUrl}
+                  href={siteSettings.instagramUrl.trim()}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="hover:text-white transition-colors"
                 >
                   Instagram
                 </a>
               )}
-              {siteSettings.pinterestUrl && (
+              {/^https?:\/\//i.test((siteSettings.pinterestUrl || '').trim()) && (
                 <a
-                  href={siteSettings.pinterestUrl}
+                  href={siteSettings.pinterestUrl.trim()}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="hover:text-white transition-colors"
                 >
                   Pinterest
                 </a>
               )}
-              {siteSettings.twitterUrl && (
+              {/^https?:\/\//i.test((siteSettings.twitterUrl || '').trim()) && (
                 <a
-                  href={siteSettings.twitterUrl}
+                  href={siteSettings.twitterUrl.trim()}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="hover:text-white transition-colors"
                 >
                   X / Journal
@@ -160,7 +160,7 @@ export function Footer() {
                 <a
                   href={`https://wa.me/${whatsappDigits}`}
                   target="_blank"
-                  rel="noreferrer"
+                  rel="noopener noreferrer"
                   className="hover:text-white transition-colors"
                 >
                   WhatsApp Concierge

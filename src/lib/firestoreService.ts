@@ -3,6 +3,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   serverTimestamp,
   setDoc,
@@ -597,6 +598,64 @@ export async function adjustProductVariantStock(params: {
   }
 }
 
+async function fetchDocFresh(ref: ReturnType<typeof doc>) {
+  try {
+    return await getDocFromServer(ref);
+  } catch {
+    return await getDoc(ref);
+  }
+}
+
+export function calculatePromoDiscountAmount(
+  promo: Pick<Promotion, 'type' | 'value' | 'minOrderAmount' | 'active' | 'expiresAt'> | null | undefined,
+  subtotal: number
+): { eligible: boolean; discountAmount: number; reason?: string } {
+  const safeSubtotal = Math.max(0, Math.round(Number(subtotal) || 0));
+  if (!promo) return { eligible: false, discountAmount: 0 };
+  if (!promo.active) {
+    return { eligible: false, discountAmount: 0, reason: 'This promo code is currently disabled.' };
+  }
+  if (promo.expiresAt && new Date(promo.expiresAt) < new Date()) {
+    return { eligible: false, discountAmount: 0, reason: 'This promo code has expired.' };
+  }
+  const minAmount = Math.round(Number(promo.minOrderAmount || 0));
+  if (safeSubtotal < minAmount) {
+    return {
+      eligible: false,
+      discountAmount: 0,
+      reason: `Minimum order of ${formatINR(minAmount)} required for this promo code.`,
+    };
+  }
+  const value = Math.round(Number(promo.value || 0));
+  const discountAmount =
+    promo.type === 'percentage'
+      ? Math.round((safeSubtotal * value) / 100)
+      : Math.min(safeSubtotal, value);
+  return { eligible: true, discountAmount: Math.max(0, Math.min(safeSubtotal, discountAmount)) };
+}
+
+export function calculateOrderTotals(params: {
+  subtotal: number;
+  discountAmount: number;
+  freeShippingThreshold: number;
+  standardShippingCost: number;
+}): {
+  subtotal: number;
+  discountAmount: number;
+  netAfterDiscount: number;
+  shippingCost: number;
+  total: number;
+} {
+  const subtotal = Math.max(0, Math.round(Number(params.subtotal) || 0));
+  const discountAmount = Math.max(0, Math.min(subtotal, Math.round(Number(params.discountAmount) || 0)));
+  const netAfterDiscount = Math.max(0, subtotal - discountAmount);
+  const threshold = Math.max(0, Math.round(Number(params.freeShippingThreshold ?? 999)));
+  const stdCost = Math.max(0, Math.round(Number(params.standardShippingCost ?? 79)));
+  const shippingCost = netAfterDiscount >= threshold ? 0 : stdCost;
+  const total = subtotal - discountAmount + shippingCost;
+  return { subtotal, discountAmount, netAfterDiscount, shippingCost, total };
+}
+
 export async function validatePromoCode(
   rawCode: string,
   subtotal: number
@@ -607,31 +666,23 @@ export async function validatePromoCode(
   }
 
   try {
-    const snap = await getDoc(doc(db, 'promotions', code));
+    const snap = await fetchDocFresh(doc(db, 'promotions', code));
     if (!snap.exists()) {
       return { valid: false, discountAmount: 0, error: 'Promo code not found or inactive.' };
     }
     const data = snap.data() as Promotion;
-    if (!data.active) {
-      return { valid: false, discountAmount: 0, error: 'This promo code is currently disabled.' };
-    }
-    if (data.expiresAt && new Date(data.expiresAt) < new Date()) {
-      return { valid: false, discountAmount: 0, error: 'This promo code has expired.' };
-    }
-    if (subtotal < data.minOrderAmount) {
+    const calc = calculatePromoDiscountAmount(data, subtotal);
+    if (!calc.eligible) {
       return {
         valid: false,
         discountAmount: 0,
-        error: `Minimum order of ${formatINR(data.minOrderAmount)} required for ${code}.`,
+        error:
+          calc.reason?.replace('this promo code', code) ||
+          `Promo code ${code} cannot be applied to this order.`,
       };
     }
 
-    const discountAmount =
-      data.type === 'percentage'
-        ? Math.round((subtotal * data.value) / 100)
-        : Math.min(subtotal, data.value);
-
-    return { valid: true, promo: data, discountAmount };
+    return { valid: true, promo: data, discountAmount: calc.discountAmount };
   } catch {
     return { valid: false, discountAmount: 0, error: 'Promo code not found or unavailable.' };
   }
@@ -651,26 +702,48 @@ export async function placeCustomerOrder(params: {
   notes: string;
   shippingProvider?: string;
   estimatedDelivery?: string;
-}): Promise<{ orderId: string; orderNumber: string; total: number }> {
-  const activeAuthUid = auth.currentUser?.uid;
-  if (!activeAuthUid) {
+}): Promise<{
+  orderId: string;
+  orderNumber: string;
+  subtotal: number;
+  promoCode: string;
+  discountAmount: number;
+  shippingCost: number;
+  total: number;
+}> {
+  const activeUser = auth.currentUser;
+  const activeAuthUid = activeUser?.uid;
+  if (!activeUser || !activeAuthUid) {
     throw new Error('Your sign-in session expired. Please sign in again to place your order.');
   }
   const verifiedUserId = activeAuthUid;
 
+  // Ensure a fresh Firebase Auth ID token is ready for Firestore security rules
+  try {
+    await activeUser.getIdToken();
+  } catch {
+    throw new Error('Could not verify your sign-in session. Please sign in again and retry.');
+  }
+
   const orderId = params.orderId
     ? sanitizeId(params.orderId)
-    : `ord-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+    : `ord-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
   const orderNumber = `KV-${new Date().getFullYear()}-${Math.floor(1000 + Math.random() * 9000)}`;
 
-  // 1. Authoritatively reconcile item prices against live Firestore product documents
-  //    so stale localStorage cart prices never trigger server-side pricing rule rejections.
+  // 1. Authoritatively reconcile item prices against live Firestore server product documents
   const slicedItems = params.items.slice(0, 7);
+  if (slicedItems.length === 0) {
+    throw new Error('Your shopping bag is empty. Please add a T-shirt before placing an order.');
+  }
   const verifiedItems: OrderItem[] = [];
   for (const item of slicedItems) {
+    const cleanProductId = String(item.productId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(cleanProductId)) {
+      throw new Error(`Invalid product reference for "${item.name || 'item'}". Please refresh your bag.`);
+    }
     let prodSnap;
     try {
-      prodSnap = await getDoc(doc(db, 'products', item.productId));
+      prodSnap = await fetchDocFresh(doc(db, 'products', cleanProductId));
     } catch {
       throw new Error(
         `"${item.name}" is currently unavailable in the live catalog. Please remove it from your bag and try again.`
@@ -682,8 +755,8 @@ export async function placeCustomerOrder(params: {
       );
     }
     const pdata = prodSnap.data();
-    const rawPrice = Math.round(Number(pdata.price || 0));
-    const rawDiscount = Math.round(Number(pdata.discountPrice || 0));
+    const rawPrice = Math.trunc(Math.round(Number(pdata.price || 0)));
+    const rawDiscount = Math.trunc(Math.round(Number(pdata.discountPrice || 0)));
     const liveEffectivePrice = rawDiscount > 0 && rawDiscount < rawPrice ? rawDiscount : rawPrice;
     if (!Number.isFinite(liveEffectivePrice) || liveEffectivePrice < 1) {
       throw new Error(`Invalid catalog pricing for "${item.name}".`);
@@ -700,71 +773,173 @@ export async function placeCustomerOrder(params: {
         : rawImgs[0] || '/src/assets/images/mens_oversized_black_tee_1795777633835.jpg';
 
     verifiedItems.push({
-      productId: item.productId,
+      productId: cleanProductId,
       name: String(pdata.name || item.name || 'T-Shirt').trim().slice(0, 120) || 'T-Shirt',
       sku: String(pdata.sku || item.sku || 'KOVA-TEE').trim().slice(0, 40) || 'KOVA-TEE',
       price: liveEffectivePrice,
-      quantity: Math.max(1, Math.min(20, Math.round(item.quantity))),
+      quantity: Math.max(1, Math.min(20, Math.trunc(Math.round(Number(item.quantity) || 1)))),
       size: (item.size || 'M').trim().slice(0, 20) || 'M',
       color: (item.color || 'Black').trim().slice(0, 40) || 'Black',
       image: safeImg.slice(0, 1500),
     });
   }
 
-  const subtotal = verifiedItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
+  const requestedPromoCode = (params.promoCode || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, '')
+    .slice(0, 32);
 
-  // 2. Authoritatively reconcile promo code discount against live Firestore promotion doc
-  let verifiedPromoCode = params.promoCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 32);
+  // 2. Verify order totals against Express backend (/api/orders/verify-totals),
+  //    which reads live Firestore products, promotions, and siteSettings/store.
+  let verifiedSubtotal = verifiedItems.reduce((sum, item) => sum + item.price * item.quantity, 0);
+  let verifiedPromoCode = '';
   let verifiedDiscount = 0;
-  if (verifiedPromoCode) {
-    try {
-      const promoSnap = await getDoc(doc(db, 'promotions', verifiedPromoCode));
-      if (promoSnap.exists()) {
-        const promo = promoSnap.data();
-        if (promo.active === true && subtotal >= Number(promo.minOrderAmount || 0)) {
-          verifiedDiscount =
-            promo.type === 'percentage'
-              ? Math.round((subtotal * Number(promo.value || 0)) / 100)
-              : Math.min(subtotal, Math.round(Number(promo.value || 0)));
-        } else {
-          verifiedPromoCode = '';
-          verifiedDiscount = 0;
-        }
-      } else {
-        verifiedPromoCode = '';
-        verifiedDiscount = 0;
-      }
-    } catch {
-      verifiedPromoCode = '';
-      verifiedDiscount = 0;
-    }
-  }
-
-  // 3. Authoritatively reconcile shipping cost against live Firestore siteSettings/store
   let liveFreeThreshold = 999;
   let liveStdShipping = 79;
+  let verifiedShippingCost = 0;
+  let verifiedTotal = 0;
+  let serverVerified = false;
+
   try {
-    const settingsSnap = await getDoc(doc(db, 'siteSettings', 'store'));
-    if (settingsSnap.exists()) {
-      const sdata = settingsSnap.data();
-      if (typeof sdata.freeShippingThreshold === 'number' && Number.isFinite(sdata.freeShippingThreshold)) {
-        liveFreeThreshold = Math.round(sdata.freeShippingThreshold);
+    const verifyRes = await fetch('/api/orders/verify-totals', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        items: verifiedItems.map((i) => ({ productId: i.productId, quantity: i.quantity })),
+        promoCode: requestedPromoCode,
+      }),
+    });
+
+    if (verifyRes.ok) {
+      const serverData = (await verifyRes.json()) as {
+        verified?: boolean;
+        items?: Array<{ productId: string; unitPrice: number; quantity: number }>;
+        subtotal?: number;
+        promoCode?: string;
+        discountAmount?: number;
+        promoError?: string | null;
+        freeShippingThreshold?: number;
+        shippingCost?: number;
+        total?: number;
+      };
+
+      if (requestedPromoCode && serverData.promoError) {
+        throw new Error(serverData.promoError);
       }
-      if (typeof sdata.standardShippingCost === 'number' && Number.isFinite(sdata.standardShippingCost)) {
-        liveStdShipping = Math.round(sdata.standardShippingCost);
+
+      if (serverData.verified && Array.isArray(serverData.items)) {
+        // Align unit prices directly with server-verified live Firestore prices
+        for (let idx = 0; idx < verifiedItems.length; idx += 1) {
+          const srvItem = serverData.items[idx];
+          if (srvItem && srvItem.productId === verifiedItems[idx].productId && srvItem.unitPrice >= 1) {
+            verifiedItems[idx].price = Math.trunc(Math.round(srvItem.unitPrice));
+          }
+        }
+        verifiedSubtotal = Math.trunc(Math.round(Number(serverData.subtotal || 0)));
+        verifiedPromoCode = typeof serverData.promoCode === 'string' ? serverData.promoCode : '';
+        verifiedDiscount = Math.trunc(Math.round(Number(serverData.discountAmount || 0)));
+        liveFreeThreshold = Math.trunc(Math.round(Number(serverData.freeShippingThreshold ?? 999)));
+        verifiedShippingCost = Math.trunc(Math.round(Number(serverData.shippingCost ?? 0)));
+        verifiedTotal = Math.trunc(Math.round(Number(serverData.total || 0)));
+        serverVerified = true;
+      }
+    } else if (verifyRes.status >= 400 && verifyRes.status < 500) {
+      const errBody = (await verifyRes.json().catch(() => ({}))) as { error?: string };
+      if (errBody.error) {
+        throw new Error(errBody.error);
       }
     }
-  } catch {
-    // Fallback to default threshold/cost if settings doc is absent
+  } catch (err) {
+    // Re-throw genuine validation / promo errors; only fall back on network/server unavailability
+    if (
+      err instanceof Error &&
+      !err.message.toLowerCase().includes('fetch') &&
+      !err.message.toLowerCase().includes('network') &&
+      !err.message.toLowerCase().includes('abort')
+    ) {
+      throw err;
+    }
   }
 
-  const netAfterDiscount = Math.max(0, subtotal - verifiedDiscount);
-  const verifiedShippingCost = netAfterDiscount >= liveFreeThreshold ? 0 : liveStdShipping;
-  const total = subtotal - verifiedDiscount + verifiedShippingCost;
+  // Fallback reconciliation directly against live Firestore server documents if backend API was unavailable
+  if (!serverVerified) {
+    if (requestedPromoCode) {
+      const promoSnap = await fetchDocFresh(doc(db, 'promotions', requestedPromoCode));
+      if (!promoSnap.exists()) {
+        throw new Error(`Promo code ${requestedPromoCode} is not active or does not exist.`);
+      }
+      const promo = promoSnap.data() as Promotion;
+      const promoCalc = calculatePromoDiscountAmount(promo, verifiedSubtotal);
+      if (!promoCalc.eligible) {
+        throw new Error(
+          promoCalc.reason?.replace('this promo code', requestedPromoCode) ||
+            `Promo code ${requestedPromoCode} cannot be applied to this order.`
+        );
+      }
+      verifiedPromoCode = requestedPromoCode;
+      verifiedDiscount = promoCalc.discountAmount;
+    }
 
+    try {
+      const settingsSnap = await fetchDocFresh(doc(db, 'siteSettings', 'store'));
+      if (settingsSnap.exists()) {
+        const sdata = settingsSnap.data();
+        if (typeof sdata.freeShippingThreshold === 'number' && Number.isFinite(sdata.freeShippingThreshold)) {
+          liveFreeThreshold = Math.trunc(Math.round(sdata.freeShippingThreshold));
+        }
+        if (typeof sdata.standardShippingCost === 'number' && Number.isFinite(sdata.standardShippingCost)) {
+          liveStdShipping = Math.trunc(Math.round(sdata.standardShippingCost));
+        }
+      }
+    } catch {
+      // Fallback to default threshold/cost if settings doc is absent
+    }
+
+    const fallbackTotals = calculateOrderTotals({
+      subtotal: verifiedSubtotal,
+      discountAmount: verifiedDiscount,
+      freeShippingThreshold: liveFreeThreshold,
+      standardShippingCost: liveStdShipping,
+    });
+    verifiedSubtotal = fallbackTotals.subtotal;
+    verifiedDiscount = fallbackTotals.discountAmount;
+    verifiedShippingCost = fallbackTotals.shippingCost;
+    verifiedTotal = fallbackTotals.total;
+  }
+
+  // Ensure empty promoCode always carries 0 discountAmount
+  if (!verifiedPromoCode) {
+    verifiedDiscount = 0;
+  }
+
+  const cleanName = params.customerName.trim().slice(0, 100);
+  if (cleanName.length < 2) {
+    throw new Error('Please enter your full name (at least 2 characters).');
+  }
+  const cleanEmail = params.customerEmail.trim().slice(0, 120);
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
+    throw new Error('Please enter a valid email address.');
+  }
+  const normalizedPhone = formatIndianMobile(params.customerPhone);
+  if (!/^\+91 [6-9]\d{4} \d{5}$/.test(normalizedPhone)) {
+    throw new Error('Please enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.');
+  }
   const pinCodeClean = (params.shippingAddress.pinCode || params.shippingAddress.postalCode || '')
     .replace(/\D/g, '')
     .slice(0, 6);
+  if (!/^[1-9]\d{5}$/.test(pinCodeClean)) {
+    throw new Error('Please enter a valid 6-digit Indian PIN code (starting with 1–9).');
+  }
+  const cleanCity = params.shippingAddress.city.trim().slice(0, 80);
+  if (cleanCity.length < 2) {
+    throw new Error('Please enter a valid Indian city name.');
+  }
+  const cleanState = params.shippingAddress.state.trim().slice(0, 80);
+  if (cleanState.length < 2) {
+    throw new Error('Please select a valid Indian State or Union Territory.');
+  }
+
   const houseClean = (params.shippingAddress.houseNumber || '').trim().slice(0, 100);
   const streetClean = (params.shippingAddress.streetArea || '').trim().slice(0, 160);
   const landmarkClean = (params.shippingAddress.landmark || '').trim().slice(0, 120);
@@ -773,71 +948,110 @@ export async function placeCustomerOrder(params: {
     [houseClean, streetClean, landmarkClean ? `Near ${landmarkClean}` : '']
       .filter(Boolean)
       .join(', ');
-  const combinedAddress =
-    rawCombined.length >= 4
-      ? rawCombined
-      : `${rawCombined}, ${params.shippingAddress.city.trim()}`.slice(0, 250);
-  const normalizedPhone = formatIndianMobile(params.customerPhone);
+  const combinedAddress = (
+    rawCombined.length >= 4 ? rawCombined : `${rawCombined}, ${cleanCity}`
+  ).slice(0, 250);
+  if (combinedAddress.length < 4) {
+    throw new Error('Please enter a complete delivery address (at least 4 characters).');
+  }
 
   const orderPath = `orders/${orderId}`;
+  const orderDoc: Record<string, unknown> = {
+    orderNumber,
+    userId: verifiedUserId,
+    customerName: cleanName,
+    customerEmail: cleanEmail,
+    customerPhone: normalizedPhone.slice(0, 30),
+    shippingAddress: {
+      address: combinedAddress,
+      houseNumber: houseClean,
+      streetArea: streetClean,
+      landmark: landmarkClean,
+      city: cleanCity,
+      state: cleanState,
+      postalCode: pinCodeClean,
+      pinCode: pinCodeClean,
+    },
+    items: verifiedItems,
+    subtotal: verifiedSubtotal,
+    promoCode: verifiedPromoCode,
+    discountAmount: verifiedDiscount,
+    shippingCost: verifiedShippingCost,
+    total: verifiedTotal,
+    paymentMethod: 'COD',
+    paymentStatus: 'Pending',
+    status: 'Placed',
+    notes: (params.notes || '').trim().slice(0, 500),
+    currency: 'INR',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (params.shippingProvider && params.shippingProvider.trim()) {
+    orderDoc.shippingProvider = params.shippingProvider.trim().slice(0, 80);
+  }
+  if (params.estimatedDelivery && params.estimatedDelivery.trim()) {
+    orderDoc.estimatedDelivery = params.estimatedDelivery.trim().slice(0, 80);
+  }
+
   try {
-    const batch = writeBatch(db);
-    const orderDoc: Record<string, unknown> = {
+    // 3. Commit the customer's verified COD order document directly (standalone write
+    //    so admin notification errors can never roll back a legitimate customer order).
+    await setDoc(doc(db, 'orders', orderId), orderDoc);
+  } catch (error) {
+    console.error('Order create diagnostic:', {
+      orderId,
       orderNumber,
-      userId: verifiedUserId,
-      customerName: params.customerName.trim().slice(0, 100),
-      customerEmail: params.customerEmail.trim().slice(0, 120),
-      customerPhone: normalizedPhone.slice(0, 30),
-      shippingAddress: {
-        address: combinedAddress.slice(0, 250),
-        houseNumber: houseClean,
-        streetArea: streetClean,
-        landmark: landmarkClean,
-        city: params.shippingAddress.city.trim().slice(0, 80),
-        state: params.shippingAddress.state.trim().slice(0, 80),
-        postalCode: pinCodeClean,
-        pinCode: pinCodeClean,
-      },
-      items: verifiedItems,
-      subtotal: Math.round(subtotal),
+      serverVerified,
+      docKeys: Object.keys(orderDoc),
+      addrKeys: Object.keys(orderDoc.shippingAddress as Record<string, unknown>),
+      itemCount: verifiedItems.length,
+      items: verifiedItems.map((i) => ({
+        productId: i.productId,
+        price: i.price,
+        qty: i.quantity,
+        skuLen: i.sku.length,
+        imgLen: i.image.length,
+        keys: Object.keys(i),
+      })),
+      subtotal: verifiedSubtotal,
       promoCode: verifiedPromoCode,
-      discountAmount: Math.round(verifiedDiscount),
-      shippingCost: Math.round(verifiedShippingCost),
-      total: Math.round(total),
-      paymentMethod: 'COD',
-      paymentStatus: 'Pending',
-      status: 'Placed',
-      notes: (params.notes || '').trim().slice(0, 500),
-      currency: 'INR',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
+      discountAmount: verifiedDiscount,
+      shippingCost: verifiedShippingCost,
+      total: verifiedTotal,
+      liveFreeThreshold,
+      liveStdShipping,
+      addressLen: combinedAddress.length,
+      phoneLen: normalizedPhone.length,
+      pinLen: pinCodeClean.length,
+    });
+    handleFirestoreError(error, OperationType.CREATE, orderPath);
+  }
 
-    if (params.shippingProvider) {
-      orderDoc.shippingProvider = params.shippingProvider.trim().slice(0, 80);
-    }
-    if (params.estimatedDelivery) {
-      orderDoc.estimatedDelivery = params.estimatedDelivery.trim().slice(0, 80);
-    }
-
-    batch.set(doc(db, 'orders', orderId), orderDoc);
-
-    // Atomic notification matching Pillar 7 Atomicity Guarantee
-    const notifId = `notif-ord-${Date.now()}`;
-    batch.set(doc(db, 'notifications', notifId), {
+  // 4. Create deterministic 1:1 admin notification (best-effort; never blocks order confirmation)
+  const notifId = `notif-ord-${orderId}`;
+  try {
+    await setDoc(doc(db, 'notifications', notifId), {
       type: 'new_order',
       title: `New COD Order ${orderNumber}`,
-      message: `${params.customerName.trim().slice(0, 60)} placed a COD order totaling ${formatINR(Math.round(total))}.`,
+      message: `${cleanName.slice(0, 60)} placed a COD order totaling ${formatINR(verifiedTotal)}.`,
       relatedId: orderId,
       read: false,
       createdAt: serverTimestamp(),
     });
-
-    await batch.commit();
-    return { orderId, orderNumber, total: Math.round(total) };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, orderPath);
+  } catch (notifErr) {
+    console.warn('Admin order notification skipped:', notifErr);
   }
+
+  return {
+    orderId,
+    orderNumber,
+    subtotal: verifiedSubtotal,
+    promoCode: verifiedPromoCode,
+    discountAmount: verifiedDiscount,
+    shippingCost: verifiedShippingCost,
+    total: verifiedTotal,
+  };
 }
 
 export async function updateOrderByAdmin(
