@@ -40,7 +40,7 @@ service cloud.firestore {
           isVerifiedUser() &&
           'email' in request.auth.token &&
           (
-            request.auth.token.email == 'acp161008@gmail.com' ||
+            request.auth.token.email == 'kovaatelier01@gmail.com' ||
             request.auth.token.email == 'ayushprajapti1610@gmail.com'
           )
         ) ||
