@@ -10,13 +10,15 @@ service firebase.storage {
       return request.auth != null && (
         (
           request.auth.token.email_verified == true &&
-          request.auth.token.email in [
-            'acp161008@gmail.com',
-            'ayushprajapti1610@gmail.com'
-          ]
+          request.auth.token.email == 'kovaatelier01@gmail.com'
         ) ||
-        firestore.exists(
-          /databases/ai-studio-456f60b0-146a-4c5a-b616-8a7ca0ff47f0/documents/admins/$(request.auth.uid)
+        (
+          firestore.exists(
+            /databases/ai-studio-456f60b0-146a-4c5a-b616-8a7ca0ff47f0/documents/admins/$(request.auth.uid)
+          ) &&
+          firestore.get(
+            /databases/ai-studio-456f60b0-146a-4c5a-b616-8a7ca0ff47f0/documents/admins/$(request.auth.uid)
+          ).data.email == 'kovaatelier01@gmail.com'
         )
       );
     }

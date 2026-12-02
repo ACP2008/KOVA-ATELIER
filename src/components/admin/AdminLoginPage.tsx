@@ -11,8 +11,13 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
-import { sendPasswordReset, signInWithEmailPassword } from '../../lib/firebase';
-import { verifyAdminBackendAccess } from '../../lib/firestoreService';
+import {
+  sendPasswordReset,
+  sendVerificationEmail,
+  signInWithEmailPassword,
+  signOutUser,
+} from '../../lib/firebase';
+import { AUTHORIZED_ADMIN_EMAIL, verifyAdminBackendAccess } from '../../lib/firestoreService';
 
 function formatAuthError(error: unknown): string {
   const code =
@@ -77,9 +82,16 @@ export function AdminLoginPage() {
     e.preventDefault();
     setErrorMessage(null);
 
-    const trimmedEmail = email.trim();
+    const trimmedEmail = email.trim().toLowerCase();
     if (!trimmedEmail || !password) {
       setErrorMessage('Please enter both your admin email and password.');
+      return;
+    }
+
+    if (trimmedEmail !== AUTHORIZED_ADMIN_EMAIL) {
+      setErrorMessage(
+        'Unauthorized access: This account is not authorized to access the KOVA ATELIER admin panel.'
+      );
       return;
     }
 
@@ -95,8 +107,24 @@ export function AdminLoginPage() {
       );
 
       if (!verified) {
+        if (
+          signedInUser.email?.trim().toLowerCase() === AUTHORIZED_ADMIN_EMAIL &&
+          !signedInUser.emailVerified
+        ) {
+          try {
+            await sendVerificationEmail(signedInUser);
+          } catch {
+            // Verification email may already have been sent recently
+          }
+          await signOutUser();
+          setErrorMessage(
+            'Email verification required: Please open the verification link sent to kovaatelier01@gmail.com (or sign in with Google once to verify), then sign in again.'
+          );
+          return;
+        }
+        await signOutUser();
         setErrorMessage(
-          'Unauthorized access: This account does not have administrator privileges in Firestore.'
+          'Unauthorized access: This account does not have administrator privileges.'
         );
         return;
       }

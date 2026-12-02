@@ -4,11 +4,13 @@ import {
   browserSessionPersistence,
   getAuth,
   GoogleAuthProvider,
+  sendEmailVerification,
   sendPasswordResetEmail,
   setPersistence,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  type User,
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import {
@@ -120,6 +122,10 @@ export async function signInWithEmailPassword(
 
 export async function sendPasswordReset(email: string) {
   return sendPasswordResetEmail(auth, email.trim());
+}
+
+export async function sendVerificationEmail(user: User) {
+  return sendEmailVerification(user);
 }
 
 export async function signOutUser() {

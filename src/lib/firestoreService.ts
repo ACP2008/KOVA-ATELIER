@@ -44,9 +44,10 @@ import {
 } from '../data/seedCatalog';
 import { formatINR, formatIndianMobile } from './indiaLocale';
 
+export const AUTHORIZED_ADMIN_EMAIL = 'kovaatelier01@gmail.com';
+
 export const BOOTSTRAP_ADMIN_EMAILS = [
-  'acp161008@gmail.com',
-  'ayushprajapti1610@gmail.com',
+  AUTHORIZED_ADMIN_EMAIL,
 ];
 
 export function timestampToIso(val: unknown): string {
@@ -86,29 +87,31 @@ export async function verifyAdminBackendAccess(
   email: string | null,
   emailVerified: boolean
 ): Promise<boolean> {
-  if (!uid) return false;
+  if (!uid || !email) return false;
 
-  // 1. Primary server-side check: Firestore /admins/{uid} role document
+  const normalizedEmail = email.trim().toLowerCase();
+  // Strictly restrict admin access to the sole authorized administrator email
+  if (normalizedEmail !== AUTHORIZED_ADMIN_EMAIL) {
+    return false;
+  }
+
+  // 1. Verified authorized administrator email (mirrors Firestore security rules)
+  if (emailVerified) {
+    return true;
+  }
+
+  // 2. Trusted Firestore /admins/{uid} record bound to the authorized email
   try {
     const snap = await getDoc(doc(db, 'admins', uid));
     if (snap.exists()) {
       const data = snap.data();
-      if (!('role' in data) || data.role === 'admin') {
+      const docEmail = typeof data.email === 'string' ? data.email.trim().toLowerCase() : '';
+      if (docEmail === AUTHORIZED_ADMIN_EMAIL && (!('role' in data) || data.role === 'admin')) {
         return true;
       }
-      return false;
     }
   } catch {
-    // Fall through to verified bootstrap email check if read denied
-  }
-
-  // 2. Verified authorized admin email check (mirrors Firestore security rules)
-  if (
-    emailVerified &&
-    email &&
-    BOOTSTRAP_ADMIN_EMAILS.some((allowed) => allowed.toLowerCase() === email.toLowerCase())
-  ) {
-    return true;
+    // Read denied or unavailable
   }
 
   return false;

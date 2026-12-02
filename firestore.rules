@@ -24,14 +24,16 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
+    function isFirestoreAdminDoc(adminData) {
+      return (!('role' in adminData) || adminData.role == 'admin')
+        && 'email' in adminData
+        && adminData.email == 'kovaatelier01@gmail.com';
+    }
+
     function hasFirestoreAdminRole() {
       return isSignedIn()
         && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
         && isFirestoreAdminDoc(get(/databases/$(database)/documents/admins/$(request.auth.uid)).data);
-    }
-
-    function isFirestoreAdminDoc(adminData) {
-      return !('role' in adminData) || adminData.role == 'admin';
     }
 
     function isAdmin() {
@@ -39,10 +41,7 @@ service cloud.firestore {
         (
           isVerifiedUser() &&
           'email' in request.auth.token &&
-          (
-            request.auth.token.email == 'kovaatelier01@gmail.com' ||
-            request.auth.token.email == 'ayushprajapti1610@gmail.com'
-          )
+          request.auth.token.email == 'kovaatelier01@gmail.com'
         ) ||
         hasFirestoreAdminRole()
       );
@@ -173,34 +172,43 @@ service cloud.firestore {
         && (!('pinCode' in addr) || (addr.pinCode is string && addr.pinCode.size() <= 10));
     }
 
+    function isValidOrderShippingAddressCreate(addr) {
+      return addr is map
+        && addr.size() == (
+          5
+          + ('houseNumber' in addr ? 1 : 0)
+          + ('streetArea' in addr ? 1 : 0)
+          + ('landmark' in addr ? 1 : 0)
+        )
+        && addr.address is string && addr.address.size() >= 4 && addr.address.size() <= 250
+        && (!('houseNumber' in addr) || (addr.houseNumber is string && addr.houseNumber.size() <= 100))
+        && (!('streetArea' in addr) || (addr.streetArea is string && addr.streetArea.size() <= 160))
+        && (!('landmark' in addr) || (addr.landmark is string && addr.landmark.size() <= 120))
+        && addr.city is string && addr.city.size() >= 2 && addr.city.size() <= 80
+        && addr.state is string && addr.state.size() >= 2 && addr.state.size() <= 80
+        && addr.postalCode == addr.pinCode
+        && addr.pinCode is string && addr.pinCode.matches('^[1-9][0-9]{5}$');
+    }
+
     function getEffectivePrice(prod) {
       return ('discountPrice' in prod && prod.discountPrice > 0 && prod.discountPrice < prod.price)
         ? prod.discountPrice
         : prod.price;
     }
 
-    function isValidOrderItem(item) {
+    function isItemPriceValid(item) {
+      let prod = get(/databases/$(database)/documents/products/$(item.productId)).data;
       return item is map
         && item.size() == 8
-        && item.keys().hasAll(['productId', 'name', 'sku', 'price', 'quantity', 'size', 'color', 'image'])
-        && item.productId is string && item.productId.size() <= 128 && item.productId.matches('^[a-zA-Z0-9_\\-]+$')
+        && item.productId is string && item.productId.matches('^[a-zA-Z0-9_\\-]{1,128}$')
         && item.name is string && item.name.size() <= 120
         && item.sku is string && item.sku.size() <= 40
-        && item.price is int && item.price >= 1 && item.price <= 500000
-        && item.quantity is int && item.quantity >= 1 && item.quantity <= 20
         && item.size is string && item.size.size() <= 20
         && item.color is string && item.color.size() <= 40
-        && item.image is string && item.image.size() <= 1500
-        && !item.image.matches('^(data:|blob:|file:).*');
-    }
-
-    function isItemPriceMatchingCatalog(productId, price) {
-      let prodPath = /databases/$(database)/documents/products/$(productId);
-      return exists(prodPath) && price == getEffectivePrice(get(prodPath).data);
-    }
-
-    function isItemPriceValid(item) {
-      return isValidOrderItem(item) && isItemPriceMatchingCatalog(item.productId, item.price);
+        && item.image is string && item.image.size() <= 1500 && !item.image.matches('^(data:|blob:|file:).*')
+        && item.quantity is int && item.quantity >= 1 && item.quantity <= 20
+        && prod.status == 'active'
+        && item.price == getEffectivePrice(prod);
     }
 
     function computeServerSubtotal(items) {
@@ -216,8 +224,6 @@ service cloud.firestore {
 
     function isPromoMatchingDiscount(promo, subtotal, discountAmount) {
       return promo.active == true
-        && isNumeric(promo.minOrderAmount)
-        && isNumeric(promo.value)
         && subtotal >= promo.minOrderAmount
         && (
           (promo.type == 'percentage' && discountAmount == math.round((subtotal * promo.value) / 100.0)) ||
@@ -227,9 +233,7 @@ service cloud.firestore {
 
     function isPromoDiscountValid(promoCode, subtotal, discountAmount) {
       return (promoCode == '' && discountAmount == 0) || (
-        promoCode != '' &&
-        isValidId(promoCode) &&
-        exists(/databases/$(database)/documents/promotions/$(promoCode)) &&
+        promoCode.matches('^[A-Z0-9_\\-]{3,32}$') &&
         isPromoMatchingDiscount(
           get(/databases/$(database)/documents/promotions/$(promoCode)).data,
           subtotal,
@@ -238,17 +242,9 @@ service cloud.firestore {
       );
     }
 
-    function getStoreShippingCost(netAmount) {
-      let s = get(/databases/$(database)/documents/siteSettings/store).data;
-      let threshold = 'freeShippingThreshold' in s ? s.freeShippingThreshold : 999;
-      let stdCost = 'standardShippingCost' in s ? s.standardShippingCost : 79;
-      return netAmount >= threshold ? 0 : stdCost;
-    }
-
     function isValidShippingCost(netAmount, shippingCost) {
-      return exists(/databases/$(database)/documents/siteSettings/store)
-        ? shippingCost == getStoreShippingCost(netAmount)
-        : shippingCost == (netAmount >= 999 ? 0 : 79);
+      let s = get(/databases/$(database)/documents/siteSettings/store).data;
+      return shippingCost == (netAmount >= s.freeShippingThreshold ? 0 : s.standardShippingCost);
     }
 
     function isValidOrderServerPricing(data) {
@@ -267,43 +263,32 @@ service cloud.firestore {
     }
 
     function isValidOrderCreate(data) {
-      let k = data.keys();
-      return k.hasAll([
-          'orderNumber', 'userId', 'customerName', 'customerEmail', 'customerPhone',
-          'shippingAddress', 'items', 'subtotal', 'promoCode', 'discountAmount',
-          'shippingCost', 'total', 'paymentMethod', 'paymentStatus', 'status',
-          'notes', 'createdAt', 'updatedAt'
-        ])
-        && k.hasOnly([
-          'orderNumber', 'userId', 'customerName', 'customerEmail', 'customerPhone',
-          'shippingAddress', 'items', 'subtotal', 'promoCode', 'discountAmount',
-          'shippingCost', 'total', 'paymentMethod', 'paymentStatus', 'status',
-          'notes', 'shippingProvider', 'trackingNumber', 'estimatedDelivery',
-          'currency', 'createdAt', 'updatedAt'
-        ])
+      return data.size() == (
+          18
+          + ('shippingProvider' in data ? 1 : 0)
+          + ('trackingNumber' in data ? 1 : 0)
+          + ('estimatedDelivery' in data ? 1 : 0)
+          + ('currency' in data ? 1 : 0)
+        )
         && data.userId == request.auth.uid
         && data.paymentMethod == 'COD'
         && data.paymentStatus == 'Pending'
         && data.status == 'Placed'
         && data.createdAt == request.time
         && data.updatedAt == request.time
-        && data.orderNumber is string && data.orderNumber.size() >= 4 && data.orderNumber.size() <= 32 && data.orderNumber.matches('^[A-Z0-9\\-]+$')
+        && data.orderNumber is string && data.orderNumber.matches('^[A-Z0-9\\-]{4,32}$')
         && data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 100
-        && isValidEmail(data.customerEmail)
-        && data.customerPhone is string && data.customerPhone.size() <= 30 && data.customerPhone.matches('^[+]91 [6-9][0-9]{4} [0-9]{5}$')
-        && isValidShippingAddress(data.shippingAddress)
-        && 'pinCode' in data.shippingAddress && data.shippingAddress.pinCode.matches('^[1-9][0-9]{5}$')
-        && data.items is list && data.items.size() >= 1 && data.items.size() <= 7
-        && data.subtotal is int && data.subtotal >= 1 && data.subtotal <= 5000000
-        && data.promoCode is string && data.promoCode.size() <= 32
-        && data.discountAmount is int && data.discountAmount >= 0 && data.discountAmount <= data.subtotal
-        && data.shippingCost is int && data.shippingCost >= 0 && data.shippingCost <= 10000
-        && data.total is int && data.total == (data.subtotal - data.discountAmount + data.shippingCost)
+        && data.customerEmail is string && data.customerEmail.size() <= 120 && data.customerEmail.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')
+        && data.customerPhone is string && data.customerPhone.matches('^[+]91 [6-9][0-9]{4} [0-9]{5}$')
+        && isValidOrderShippingAddressCreate(data.shippingAddress)
         && data.notes is string && data.notes.size() <= 500
         && (!('shippingProvider' in data) || (data.shippingProvider is string && data.shippingProvider.size() <= 80))
         && (!('trackingNumber' in data) || (data.trackingNumber is string && data.trackingNumber.size() <= 80))
         && (!('estimatedDelivery' in data) || (data.estimatedDelivery is string && data.estimatedDelivery.size() <= 80))
         && (!('currency' in data) || data.currency == 'INR')
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 7
+        && data.promoCode is string && data.promoCode.size() <= 32
+        && data.total == (data.subtotal - data.discountAmount + data.shippingCost)
         && isValidOrderServerPricing(data);
     }
 
@@ -381,6 +366,7 @@ service cloud.firestore {
         && data.keys().hasOnly(['uid', 'email', 'role', 'grantedBy', 'createdAt'])
         && data.uid == adminUid
         && isValidEmail(data.email)
+        && data.email == 'kovaatelier01@gmail.com'
         && (!('role' in data) || data.role == 'admin')
         && data.grantedBy is string && data.grantedBy.size() >= 1 && data.grantedBy.size() <= 128
         && data.createdAt is timestamp;
@@ -528,8 +514,8 @@ service cloud.firestore {
       allow get: if isValidId(orderId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
       allow create: if isSignedIn()
-        && isValidId(orderId)
-        && isValidOrderCreate(incoming());
+        && orderId.matches('^[a-zA-Z0-9_\\-]{1,128}$')
+        && isValidOrderCreate(request.resource.data);
       allow update: if (isAdmin() || isSignedIn())
         && isValidId(orderId)
         && isValidOrderBase(incoming())
@@ -690,28 +676,6 @@ service cloud.firestore {
         && incoming().subscribedAt == request.time;
       allow update: if false;
       allow delete: if isValidId(subscriberId) && isAdmin();
-    }
-
-    // TEMPORARY READ-ONLY DIAGNOSTIC PROBE ON NON-EXISTENT DOCS (REMOVED IMMEDIATELY AFTER TEST)
-    match /test/{probe} {
-      allow get: if (
-        (probe == 'p1') ||
-        (probe == 'p2' && exists(/databases/$(database)/documents/products/mens-streetwear-graphic-tee)) ||
-        (probe == 'p3' && isItemPriceMatchingCatalog('mens-streetwear-graphic-tee', 1499)) ||
-        (probe == 'p4' && isPromoDiscountValid('KOVA15', 1499, 225)) ||
-        (probe == 'p5' && isValidShippingCost(1274, 0)) ||
-        (probe == 'p6' && '+91 98765 43210'.matches('^[+]91 [6-9][0-9]{4} [0-9]{5}$') && '400001'.matches('^[1-9][0-9]{5}$') && 'KV-2026-3834'.matches('^[A-Z0-9\\-]+$') && !'/src/assets/images/mens_streetwear_graphic_tee_1795777638794.jpg'.matches('^(data:|blob:|file:).*')) ||
-        (probe == 'p7' && isValidOrderItem({
-          'productId': 'mens-streetwear-graphic-tee',
-          'name': 'Streetwear Graphic T-Shirt',
-          'sku': 'KOVA-GRF-008',
-          'price': 1499,
-          'quantity': 1,
-          'size': 'M',
-          'color': 'Faded Coal',
-          'image': '/src/assets/images/mens_streetwear_graphic_tee_1795777638794.jpg'
-        }))
-      );
     }
   }
 }

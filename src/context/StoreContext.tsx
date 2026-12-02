@@ -771,6 +771,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const logout = useCallback(async () => {
     await signOutUser();
     setIsAdmin(false);
+    setUser(null);
+    setUserProfile(null);
+    setCustomerOrders([]);
     setAdminOrders([]);
     setAdminCustomers([]);
     setAdminInventoryLogs([]);
@@ -783,6 +786,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setIsAdmin(false);
     setUser(null);
     setUserProfile(null);
+    setCustomerOrders([]);
     setAdminOrders([]);
     setAdminCustomers([]);
     setAdminInventoryLogs([]);
