@@ -691,5 +691,27 @@ service cloud.firestore {
       allow update: if false;
       allow delete: if isValidId(subscriberId) && isAdmin();
     }
+
+    // TEMPORARY READ-ONLY DIAGNOSTIC PROBE ON NON-EXISTENT DOCS (REMOVED IMMEDIATELY AFTER TEST)
+    match /test/{probe} {
+      allow get: if (
+        (probe == 'p1') ||
+        (probe == 'p2' && exists(/databases/$(database)/documents/products/mens-streetwear-graphic-tee)) ||
+        (probe == 'p3' && isItemPriceMatchingCatalog('mens-streetwear-graphic-tee', 1499)) ||
+        (probe == 'p4' && isPromoDiscountValid('KOVA15', 1499, 225)) ||
+        (probe == 'p5' && isValidShippingCost(1274, 0)) ||
+        (probe == 'p6' && '+91 98765 43210'.matches('^[+]91 [6-9][0-9]{4} [0-9]{5}$') && '400001'.matches('^[1-9][0-9]{5}$') && 'KV-2026-3834'.matches('^[A-Z0-9\\-]+$') && !'/src/assets/images/mens_streetwear_graphic_tee_1795777638794.jpg'.matches('^(data:|blob:|file:).*')) ||
+        (probe == 'p7' && isValidOrderItem({
+          'productId': 'mens-streetwear-graphic-tee',
+          'name': 'Streetwear Graphic T-Shirt',
+          'sku': 'KOVA-GRF-008',
+          'price': 1499,
+          'quantity': 1,
+          'size': 'M',
+          'color': 'Faded Coal',
+          'image': '/src/assets/images/mens_streetwear_graphic_tee_1795777638794.jpg'
+        }))
+      );
+    }
   }
 }
