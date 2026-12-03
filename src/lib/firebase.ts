@@ -233,20 +233,67 @@ function buildUniqueFileName(originalName: string, extension: 'jpg' | 'png' | 'w
   return `${Date.now()}_${rand}_${base}.${extension}`;
 }
 
-export function uploadProductImageToStorage(params: {
+function logStorageUploadError(context: string, path: string, error: unknown): void {
+  const errObj = typeof error === 'object' && error !== null ? (error as Record<string, unknown>) : null;
+  const code = errObj && 'code' in errObj && errObj.code ? String(errObj.code) : 'unknown';
+  const message =
+    errObj && 'message' in errObj && errObj.message
+      ? String(errObj.message)
+      : error instanceof Error
+        ? error.message
+        : String(error || 'Unknown Firebase Storage error');
+  const serverResponse =
+    errObj && 'serverResponse' in errObj && errObj.serverResponse
+      ? String(errObj.serverResponse)
+      : undefined;
+
+  const isPermissionIssue =
+    code === 'storage/unauthorized' || code === 'storage/unauthenticated';
+  const isNetworkOrConfigIssue =
+    code === 'storage/retry-limit-exceeded' ||
+    code === 'storage/bucket-not-found' ||
+    code === 'storage/project-not-found' ||
+    code === 'storage/unknown' ||
+    /404|cors|network|bucket/i.test(`${message} ${serverResponse ?? ''}`);
+
+  const issueCategory = isPermissionIssue
+    ? 'permission-denied'
+    : isNetworkOrConfigIssue
+      ? 'network-or-configuration'
+      : 'other';
+
+  console.error(`[Firebase Storage Upload Error] (${context})`, {
+    code,
+    message,
+    issueCategory,
+    bucket: firebaseConfig.storageBucket,
+    path,
+    serverResponse,
+    authUser: auth.currentUser
+      ? {
+          uid: auth.currentUser.uid,
+          email: auth.currentUser.email,
+          emailVerified: auth.currentUser.emailVerified,
+        }
+      : null,
+    rawError: error,
+  });
+}
+
+export async function uploadProductImageToStorage(params: {
   file: File;
   productId: string;
   onProgress?: (percent: number) => void;
 }): Promise<UploadedStorageImage> {
   const { file, productId, onProgress } = params;
   if (!auth.currentUser) {
-    return Promise.reject(
-      new Error('Admin authentication required before uploading images to Firebase Cloud Storage.')
+    throw new Error(
+      'Admin authentication required before uploading images to Firebase Cloud Storage.'
     );
   }
   const validation = validateProductImageFile(file);
   if (!validation.valid || !validation.normalizedContentType || !validation.extension) {
-    return Promise.reject(new Error(validation.error || 'Invalid image file.'));
+    throw new Error(validation.error || 'Invalid image file.');
   }
 
   const safeProductId =
@@ -255,34 +302,29 @@ export function uploadProductImageToStorage(params: {
   const fullPath = `products/${safeProductId}/${uniqueFileName}`;
   const storageRef = ref(storage, fullPath);
 
-  return new Promise((resolve, reject) => {
-    const task = uploadBytesResumable(storageRef, file, {
-      contentType: validation.normalizedContentType,
-      cacheControl: 'public, max-age=31536000',
-    });
-
-    task.on(
-      'state_changed',
-      (snapshot) => {
-        if (snapshot.totalBytes > 0) {
-          const pct = Math.min(99, Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100));
-          onProgress?.(pct);
-        }
-      },
-      (error) => {
-        reject(new Error(formatStorageError(error)));
-      },
-      async () => {
-        try {
-          const url = await getDownloadURL(task.snapshot.ref);
-          onProgress?.(100);
-          resolve({ url, path: fullPath });
-        } catch (err) {
-          reject(new Error(formatStorageError(err)));
-        }
-      }
-    );
+  const task = uploadBytesResumable(storageRef, file, {
+    contentType: validation.normalizedContentType,
+    cacheControl: 'public, max-age=31536000',
   });
+
+  const unsubscribe = task.on('state_changed', (snapshot) => {
+    if (snapshot.totalBytes > 0) {
+      const pct = Math.min(99, Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100));
+      onProgress?.(pct);
+    }
+  });
+
+  try {
+    const snapshot = await task;
+    const url = await getDownloadURL(snapshot.ref);
+    onProgress?.(100);
+    return { url, path: fullPath };
+  } catch (error) {
+    logStorageUploadError('uploadProductImageToStorage', fullPath, error);
+    throw new Error(formatStorageError(error));
+  } finally {
+    unsubscribe();
+  }
 }
 
 export function extractStoragePathFromUrl(url: string): string | null {
@@ -342,37 +384,31 @@ export async function deleteStorageFileIfExists(storagePath: string): Promise<bo
   }
 }
 
-export function uploadImageToStorage(file: File, folder = 'banners'): Promise<string> {
+export async function uploadImageToStorage(file: File, folder = 'banners'): Promise<string> {
   if (!auth.currentUser) {
-    return Promise.reject(
-      new Error('Admin authentication required before uploading images to Firebase Cloud Storage.')
+    throw new Error(
+      'Admin authentication required before uploading images to Firebase Cloud Storage.'
     );
   }
   const validation = validateProductImageFile(file);
   if (!validation.valid || !validation.normalizedContentType || !validation.extension) {
-    return Promise.reject(new Error(validation.error || 'Invalid image file.'));
+    throw new Error(validation.error || 'Invalid image file.');
   }
   const safeFolder = folder.replace(/[^a-zA-Z0-9_-]/g, '') || 'banners';
   const uniqueFileName = buildUniqueFileName(file.name, validation.extension);
-  const storageRef = ref(storage, `${safeFolder}/${uniqueFileName}`);
+  const fullPath = `${safeFolder}/${uniqueFileName}`;
+  const storageRef = ref(storage, fullPath);
 
-  return new Promise((resolve, reject) => {
-    const task = uploadBytesResumable(storageRef, file, {
-      contentType: validation.normalizedContentType,
-      cacheControl: 'public, max-age=31536000',
-    });
-
-    task.on(
-      'state_changed',
-      undefined,
-      (error) => reject(new Error(formatStorageError(error))),
-      async () => {
-        try {
-          resolve(await getDownloadURL(task.snapshot.ref));
-        } catch (err) {
-          reject(new Error(formatStorageError(err)));
-        }
-      }
-    );
+  const task = uploadBytesResumable(storageRef, file, {
+    contentType: validation.normalizedContentType,
+    cacheControl: 'public, max-age=31536000',
   });
+
+  try {
+    const snapshot = await task;
+    return await getDownloadURL(snapshot.ref);
+  } catch (error) {
+    logStorageUploadError('uploadImageToStorage', fullPath, error);
+    throw new Error(formatStorageError(error));
+  }
 }
